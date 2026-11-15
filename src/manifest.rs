@@ -247,6 +247,14 @@ pub fn filter_table_manifest(entries: &[MnfFileEntry], target_file_index: u32) -
         .map(|e| TableMatch { index: e.index, arch: e.archive_index as u32 })
 }
 
+/// Entry whose `Unk1` / `FileIndex` pair is {a, b} in either column order (ids written as "a + b").
+pub fn filter_id_pair_manifest(entries: &[MnfFileEntry], a: u32, b: u32) -> Option<TableMatch> {
+    entries
+        .iter()
+        .find(|e| (e.unknown1 == a && e.file_index == b) || (e.unknown1 == b && e.file_index == a))
+        .map(|e| TableMatch { index: e.index, arch: e.archive_index as u32 })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CellPlacementMatch {
     pub index: u32,

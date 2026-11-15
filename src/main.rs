@@ -6,6 +6,7 @@ mod manifest;
 mod colourmap;
 mod placement;
 mod worldlut;
+mod audio;
 mod model;
 mod creature;
 mod items;
@@ -73,6 +74,7 @@ struct Args {
     keeps: bool,
     keep_key: Option<u32>,
     keep_list: bool,
+    audio_list: bool,
     alliance: Option<String>,
     no_auto_variants: bool,
     world_model_lut: bool,
@@ -271,6 +273,7 @@ Options:\n  \
 --model-lut          Export the models table and write luts/models_lut.csv\n \
 --creature-lut       Export the creatures table, creature models and creature textures table and write luts/creatures_lut.csv\n \
 --keep-lut           Export the keeps table (0x5a) and write luts/keeps_lut.csv\n \
+--audio-lut          Export the audio name table (manifest ids 0x00000003 + 0x20000008) and write luts/audio.csv\n \
 --item-lut           Export the item visual templates (0x58), part materials (0x50), materials (0x05) and item names (0x171) tables and write luts/items_lut.csv\n \
 --terrain-textures  Parse the terrain texture table (file id 0x29), export every texture it references into export/terrain_textures/\n                       and write luts/terrain_textures_lut.csv. Textures already exported are skipped, so it can be re-run/resumed.\n                       Archives needing fewer than 10 of the textures are exported file-by-file instead of as a whole archive\n \
 --find-ids <list>    Search every table for these layer ids (comma-separated, e.g. the water ids of terrain kind 6) and rank the columns\n                       that contain them: the lookup table that maps a terrain layer id to water type / texture / lava...\n \
@@ -331,6 +334,7 @@ fn parse_args() -> Args {
     let mut scene_world: Option<u32> = None;
     let mut keeps = false;
     let mut keep_list = false;
+    let mut audio_list = false;
     let mut keep_key = None;
     let mut alliance: Option<String> = None;
     let mut no_auto_variants = false;
@@ -375,6 +379,7 @@ fn parse_args() -> Args {
             "--creature-lut" => creature_list = true,
             "--item-lut" => item_list = true,
             "--keep-lut" => keep_list = true,
+            "--audio-lut" => audio_list = true,
             "--size-map" => size_map = true,
             "--world-model-lut" => world_model_lut = true,
             "--with-rot" => lut_rot = true,
@@ -546,7 +551,7 @@ fn parse_args() -> Args {
         i += 1;
     }
 
-    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || model_list || creature_list || item_list || keep_list || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() {
+    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || model_list || creature_list || item_list || keep_list || audio_list || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() {
         0
     } else {
         let world_str: &String = match positional.len() {
@@ -595,6 +600,7 @@ fn parse_args() -> Args {
         keeps,
         keep_key,
         keep_list,
+        audio_list,
         alliance,
         no_auto_variants,
         world_model_lut,
@@ -718,6 +724,24 @@ fn build_item_lut(archive: &Archive, rows: &model_export::RowMap, found: &[manif
     let n = items::build_csv(&templates, &part_mats, &materials, &name_tbl, &names, &mesh_names, &out_path)
         .map_err(|e| format!("Error writing '{}': {}", out_path.display(), e))?;
     println!("Wrote {} item parts -> {}", n, out_path.display());
+    Ok(())
+}
+
+fn audio_match(archive: &Archive) -> Result<manifest::TableMatch, String> {
+    match manifest::filter_id_pair_manifest(archive.entries(), audio::AUDIO_ID_A, audio::AUDIO_ID_B) {
+        Some(m) => { println!("audio table: index {} (arch {})", m.index, m.arch); Ok(m) }
+        None => Err(format!("audio table (0x{:08x} + 0x{:08x}) not found in the manifest.", audio::AUDIO_ID_A, audio::AUDIO_ID_B)),
+    }
+}
+
+/// Unlike the other LUT sources this entry is a plain file, so it is read with `Archive::read`.
+fn build_audio(archive: &Archive, m: &manifest::TableMatch) -> Result<(), String> {
+    let data = archive.read(m.index).map_err(|e| format!("Audio table: {}", e))?;
+    std::fs::create_dir_all(LUT_DIR).map_err(|e| format!("failed to create luts dir: {}", e))?;
+    let out_path = Path::new(LUT_DIR).join("audio.csv");
+    let n = audio::parse_and_write(&data, &out_path)
+        .map_err(|e| format!("Error parsing audio table (index {}): {}", m.index, e))?;
+    println!("Wrote {} audio rows -> {}", n, out_path.display());
     Ok(())
 }
 
@@ -1405,6 +1429,16 @@ fn main() {
         };
         if args.dry_run { print_plan(&archive, "table", &[m.index]); return; }
         if let Err(e) = build_model_lut(&archive, &m) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.audio_list {
+        let m = match audio_match(&archive) {
+            Ok(m) => m,
+            Err(e) => { eprintln!("{}", e); std::process::exit(1); }
+        };
+        if args.dry_run { print_plan(&archive, "table", &[m.index]); return; }
+        if let Err(e) = build_audio(&archive, &m) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
 
