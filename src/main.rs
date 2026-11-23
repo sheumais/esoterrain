@@ -7,6 +7,7 @@ mod colourmap;
 mod placement;
 mod worldlut;
 mod audio;
+mod audio_index;
 mod model;
 mod creature;
 mod items;
@@ -75,6 +76,7 @@ struct Args {
     keep_key: Option<u32>,
     keep_list: bool,
     audio_list: bool,
+    audio_index: bool,
     alliance: Option<String>,
     no_auto_variants: bool,
     world_model_lut: bool,
@@ -273,7 +275,8 @@ Options:\n  \
 --model-lut          Export the models table and write luts/models_lut.csv\n \
 --creature-lut       Export the creatures table, creature models and creature textures table and write luts/creatures_lut.csv\n \
 --keep-lut           Export the keeps table (0x5a) and write luts/keeps_lut.csv\n \
---audio-lut          Export the audio name table (manifest ids 0x00000003 + 0x20000008) and write luts/audio.csv\n \
+--audio-lut          Export the audio name table (manifest ids 0x00000003 + 0x20000008) and write luts/audio.csv, plus the FxSoundDef (0x1e), PSBToAudioMappingDef (0x55)\n                       and GlobalAudioDef (0x86) tables with their hashes resolved to names: luts/audio_fx_sound.csv, audio_psb_mapping.csv, audio_global.csv\n \
+--audio-index        Join the audio names to the sound files: parse every Wwise bank (HIRC) in the readable archives and write luts/audio_name_to_file.csv\n                       (switch group=value -> media id -> manifest entry) and luts/audio_event_to_file.csv (events, where a bank has them). Needs the manifest only\n \
 --item-lut           Export the item visual templates (0x58), part materials (0x50), materials (0x05) and item names (0x171) tables and write luts/items_lut.csv\n \
 --terrain-textures  Parse the terrain texture table (file id 0x29), export every texture it references into export/terrain_textures/\n                       and write luts/terrain_textures_lut.csv. Textures already exported are skipped, so it can be re-run/resumed.\n                       Archives needing fewer than 10 of the textures are exported file-by-file instead of as a whole archive\n \
 --find-ids <list>    Search every table for these layer ids (comma-separated, e.g. the water ids of terrain kind 6) and rank the columns\n                       that contain them: the lookup table that maps a terrain layer id to water type / texture / lava...\n \
@@ -335,6 +338,7 @@ fn parse_args() -> Args {
     let mut keeps = false;
     let mut keep_list = false;
     let mut audio_list = false;
+    let mut audio_index = false;
     let mut keep_key = None;
     let mut alliance: Option<String> = None;
     let mut no_auto_variants = false;
@@ -380,6 +384,7 @@ fn parse_args() -> Args {
             "--item-lut" => item_list = true,
             "--keep-lut" => keep_list = true,
             "--audio-lut" => audio_list = true,
+            "--audio-index" => audio_index = true,
             "--size-map" => size_map = true,
             "--world-model-lut" => world_model_lut = true,
             "--with-rot" => lut_rot = true,
@@ -551,7 +556,7 @@ fn parse_args() -> Args {
         i += 1;
     }
 
-    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || model_list || creature_list || item_list || keep_list || audio_list || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() {
+    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() {
         0
     } else {
         let world_str: &String = match positional.len() {
@@ -601,6 +606,7 @@ fn parse_args() -> Args {
         keep_key,
         keep_list,
         audio_list,
+        audio_index,
         alliance,
         no_auto_variants,
         world_model_lut,
@@ -734,15 +740,115 @@ fn audio_match(archive: &Archive) -> Result<manifest::TableMatch, String> {
     }
 }
 
+/// `--audio-index`: name -> file. Reads the audio name table, every bank in a readable archive (Unk1 0x20000002, plus the
+/// 0x20000008 entries, which include the init bank and the big bank that holds events) and joins the HIRC graph to the
+/// manifest. Archives >= 242 are not readable: their entries are listed with accessible = 0 but never read.
+fn build_audio_index(archive: &Archive) -> Result<(), String> {
+    use audio_index::{LoadedBank, MnfRow};
+    let m = audio_match(archive)?;
+    let data = archive.read(m.index).map_err(|e| format!("Audio table: {}", e))?;
+    let table = audio::parse(&data).map_err(|e| format!("Error parsing audio table (index {}): {}", m.index, e))?;
+    let idx = audio::NameIndex::new(&table);
+
+    let rows: Vec<MnfRow> = archive.entries().iter().map(|e| MnfRow {
+        index: e.index as u32, file_index: e.file_index, unk1: e.unknown1, size: e.size, offset: e.offset as u64, arch: e.archive_index as u32,
+    }).collect();
+    {
+        // where the audio-ish entries are: Unk1 histogram (top 14) and the first manifest rows
+        let mut h: std::collections::BTreeMap<u32, (usize, u32, u32, usize)> = Default::default();
+        for r in &rows {
+            let e = h.entry(r.unk1).or_insert((0, u32::MAX, 0, 0));
+            e.0 += 1; e.1 = e.1.min(r.arch); e.2 = e.2.max(r.arch); e.3 += (r.arch >= audio_index::UNAVAILABLE_ARCHIVE) as usize;
+        }
+        let mut v: Vec<_> = h.into_iter().filter(|(k, _)| (k >> 24) == 0x20).collect();
+        v.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
+        for (k, (n, lo, hi, un)) in v.iter().take(14) {
+            println!("  Unk1 0x{:08X}: {} entries, archives {}..{}, {} in archives >= {}", k, n, lo, hi, un, audio_index::UNAVAILABLE_ARCHIVE);
+        }
+        for r in rows.iter().take(4) {
+            println!("  entry {}: file_index 0x{:X} unk1 0x{:08X} size {} arch {}", r.index, r.file_index, r.unk1, r.size, r.arch);
+        }
+    }
+    let readable = |r: &&MnfRow| r.arch < audio_index::UNAVAILABLE_ARCHIVE;
+    let bank_rows: Vec<MnfRow> = rows.iter().filter(readable)
+        .filter(|r| (r.unk1 == audio_index::UNK1_BANK && r.size > 32) || r.unk1 == audio_index::UNK1_SPECIAL || r.unk1 == audio_index::UNK1_MEDIA_BANK)
+        .copied().collect();
+    let by_index: std::collections::HashMap<u32, MnfRow> = bank_rows.iter().map(|r| (r.index, *r)).collect();
+    println!("audio index: reading {} candidate bank entries", bank_rows.len());
+
+    let mut banks: Vec<LoadedBank> = Vec::new();
+    let (mut failed, mut not_bank) = (0usize, 0usize);
+    let wanted: Vec<u32> = bank_rows.iter().map(|r| r.index).collect();
+    archive.read_each(&wanted, |e, bytes| {
+        let Some(row) = by_index.get(&(e.index as u32)) else { return };
+        match bytes {
+            Err(msg) => { failed += 1; eprintln!("Warning: {}", msg); }
+            Ok(b) => match audio_index::parse_bank(&b) {
+                Ok(bank) => banks.push(LoadedBank { entry: *row, bank }),
+                Err(_) => not_bank += 1, // name table, VO tables, ...
+            },
+        }
+    });
+    println!("audio index: {} banks parsed ({} unreadable, {} not banks)", banks.len(), failed, not_bank);
+
+    let name = |h: u32| idx.name(h).to_string();
+    let known = |h: u32| idx.known(h);
+    let is_group = |h: u32| idx.is_group(h);
+    let names = audio_index::Names { name: &name, known: &known, events: idx.events(), is_group: &is_group };
+    let rep = audio_index::build(&banks, &rows, &names, Path::new(LUT_DIR)).map_err(|e| format!("Error writing audio index: {}", e))?;
+    println!("Wrote {} compact rows (audio_name_to_media.csv), {} full-path rows (audio_name_to_file.csv); resolved {} of {} events -> {}/",
+        rep.compact_rows, rep.rows, rep.events_found, idx.events().len(), LUT_DIR);
+    println!("  distinct names (outermost switch group=value) with at least one file row: {}", rep.compact_names);
+    println!("  banks with HIRC: {}, distinct media ids referenced: {}", rep.banks_with_hirc, rep.total_media);
+    println!("  containers not parsed: {} by HIRC type {:?}  (raw bytes in audio_index_unparsed.csv)", rep.unparsed_containers, rep.unparsed_by_type);
+    println!("  media not found in manifest or loaded banks: {} by sound stream_type {:?}; media in archives >= {}: {}",
+        rep.missing_media, rep.missing_by_stream, audio_index::UNAVAILABLE_ARCHIVE, rep.inaccessible_media);
+    println!("  of the missing media, ids that exist as FileIndex of another manifest Unk1 (Unk1, count): {:?}  (list in audio_index_missing_media.csv)",
+        rep.missing_elsewhere.iter().take(8).map(|(u, n)| (format!("0x{:08X}", u), *n)).collect::<Vec<_>>());
+    Ok(())
+}
+
 /// Unlike the other LUT sources this entry is a plain file, so it is read with `Archive::read`.
+/// Also decodes the FxSoundDef / PSBToAudioMappingDef / GlobalAudioDef tables that reference the audio names.
 fn build_audio(archive: &Archive, m: &manifest::TableMatch) -> Result<(), String> {
     let data = archive.read(m.index).map_err(|e| format!("Audio table: {}", e))?;
     std::fs::create_dir_all(LUT_DIR).map_err(|e| format!("failed to create luts dir: {}", e))?;
     let out_path = Path::new(LUT_DIR).join("audio.csv");
-    let n = audio::parse_and_write(&data, &out_path)
+    let (n, idx) = audio::export(&data, &out_path)
         .map_err(|e| format!("Error parsing audio table (index {}): {}", m.index, e))?;
     println!("Wrote {} audio rows -> {}", n, out_path.display());
-    Ok(())
+    build_audio_defs(archive, &idx)
+}
+
+/// Manifest entries of the audio Def tables that exist in this archive set (missing ones are skipped).
+fn audio_def_matches(archive: &Archive) -> Vec<(u32, &'static str, manifest::TableMatch)> {
+    audio::DEF_TABLES
+        .iter()
+        .filter_map(|(fi, label, _)| manifest::filter_table_manifest(archive.entries(), *fi).map(|m| (*fi, *label, m)))
+        .collect()
+}
+
+/// A Def table that is missing or unreadable is reported and skipped; the others are still written.
+fn build_audio_defs(archive: &Archive, idx: &audio::NameIndex) -> Result<(), String> {
+    let mut errors: Vec<String> = Vec::new();
+    for (fi, label, _) in audio::DEF_TABLES.iter() {
+        let m = match manifest::filter_table_manifest(archive.entries(), *fi) {
+            Some(m) => m,
+            None => { eprintln!("{} (file_index 0x{:x}) not found in the archive table, skipped.", label, fi); continue; }
+        };
+        println!("{}: index {} (arch {})", label, m.index, m.arch);
+        let result = table_bytes(archive, &m, label)
+            .and_then(|bytes| creature::Table::from_bytes(bytes, label).map_err(|e| format!("{}: {}", label, e)))
+            .and_then(|table| {
+                audio::export_def(*fi, &table, idx, Path::new(LUT_DIR))
+                    .map_err(|e| format!("Error parsing {} (index {}): {}", label, m.index, e))
+            });
+        match result {
+            Ok((path, n)) => println!("Wrote {} {} rows -> {}", n, label, path.display()),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 fn build_keep_lut(archive: &Archive, m: &manifest::TableMatch) -> Result<(), String> {
@@ -1432,12 +1538,22 @@ fn main() {
         return;
     }
 
+    if args.audio_index {
+        if let Err(e) = build_audio_index(&archive) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
     if args.audio_list {
         let m = match audio_match(&archive) {
             Ok(m) => m,
             Err(e) => { eprintln!("{}", e); std::process::exit(1); }
         };
-        if args.dry_run { print_plan(&archive, "table", &[m.index]); return; }
+        if args.dry_run {
+            let mut plan = vec![m.index];
+            plan.extend(audio_def_matches(&archive).iter().map(|d| d.2.index));
+            print_plan(&archive, "table", &plan);
+            return;
+        }
         if let Err(e) = build_audio(&archive, &m) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
