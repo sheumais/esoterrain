@@ -6,6 +6,7 @@ mod manifest;
 mod colourmap;
 mod placement;
 mod worldlut;
+mod room_lut;
 mod audio;
 mod audio_index;
 mod model;
@@ -54,6 +55,7 @@ struct Args {
     lod_no_skirts: bool,
     list_worlds: bool,
     world_lut: bool,
+    room_lut: bool,
     model_list: bool,
     creature_list: bool,
     item_list: bool,
@@ -272,6 +274,7 @@ Options:\n  \
 --lod-no-skirts      Leave the edge-skirt triangles out of the LOD meshes (by default they are a separate `g skirt` group)\n  \
 --list-worlds        List every world found in the manifest with terrain cell data, and its grid size (no export/world arg needed)\n \
 --world-lut          Export the world table and write luts/worlds_lut.csv\n \
+--room-lut           Export the room table (0x5c) and write luts/room_lut.csv\n \
 --model-lut          Export the models table and write luts/models_lut.csv\n \
 --creature-lut       Export the creatures table, creature models and creature textures table and write luts/creatures_lut.csv\n \
 --keep-lut           Export the keeps table (0x5a) and write luts/keeps_lut.csv\n \
@@ -317,6 +320,7 @@ fn parse_args() -> Args {
     let mut lod_no_skirts = false;
     let mut list_worlds = false;
     let mut world_lut = false;
+    let mut room_lut = false;
     let mut model_list = false;
     let mut creature_list = false;
     let mut item_list = false;
@@ -379,6 +383,7 @@ fn parse_args() -> Args {
             "--lod-no-skirts" => lod_no_skirts = true,
             "--list-worlds" => list_worlds = true,
             "--world-lut" => world_lut = true,
+            "--room-lut" => room_lut = true,
             "--model-lut" => model_list = true,
             "--creature-lut" => creature_list = true,
             "--item-lut" => item_list = true,
@@ -556,7 +561,7 @@ fn parse_args() -> Args {
         i += 1;
     }
 
-    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() {
+    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || room_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() {
         0
     } else {
         let world_str: &String = match positional.len() {
@@ -584,6 +589,7 @@ fn parse_args() -> Args {
         lod_no_skirts,
         list_worlds,
         world_lut,
+        room_lut,
         model_list,
         creature_list,
         item_list,
@@ -669,6 +675,17 @@ fn build_world_lut(archive: &Archive, m: &manifest::TableMatch) -> Result<(), St
     let n = worldlut::parse_and_write(&data, &zone_names, &out_path)
         .map_err(|e| format!("Error parsing world table (index {}): {}", m.index, e))?;
     println!("Wrote {} worlds -> {}", n, out_path.display());
+    Ok(())
+}
+
+fn build_room_lut(archive: &Archive, m: &manifest::TableMatch) -> Result<(), String> {
+    let data = table_bytes(archive, m, "Room LUT")?;
+    println!("Parsing room table (index {})", m.index);
+    std::fs::create_dir_all(LUT_DIR).map_err(|e| format!("failed to create luts dir: {}", e))?;
+    let out_path = Path::new(LUT_DIR).join("room_lut.csv");
+    let n = room_lut::parse_and_write(&data, &out_path)
+        .map_err(|e| format!("Error parsing room table (index {}): {}", m.index, e))?;
+    println!("Wrote {} rooms -> {}", n, out_path.display());
     Ok(())
 }
 
@@ -871,13 +888,14 @@ const ITEM_TABLES: [(u32, &str); 4] = [
 /// World, model, creature, item and keep LUTs: every table is read by its entry index, en.lang once.
 fn run_core_luts(archive: &Archive, rows: &model_export::RowMap, args: &Args) -> Result<(), String> {
     let world = table_match(archive, manifest::WORLD_LUT_FILE_INDEX, "world table")?;
+    let room_m = table_match(archive, manifest::ROOM_LUT_FILE_INDEX, "room table")?;
     let model_m = table_match(archive, manifest::MODEL_LIST_FILE_INDEX, "model list")?;
     let creature_set = table_matches(archive, &CREATURE_TABLES)?;
     let keep_m = table_match(archive, keep_export::KEEPS_FILE_INDEX, "keeps")?;
     let item_set = table_matches(archive, &ITEM_TABLES)?;
 
     if args.dry_run {
-        let mut all: Vec<u32> = [world.index, model_m.index, keep_m.index].to_vec();
+        let mut all: Vec<u32> = [world.index, room_m.index, model_m.index, keep_m.index].to_vec();
         all.extend(creature_set.iter().chain(item_set.iter()).map(|m| m.index));
         print_plan(archive, "table", &all);
         return Ok(());
@@ -886,6 +904,7 @@ fn run_core_luts(archive: &Archive, rows: &model_export::RowMap, args: &Args) ->
     let mut errors: Vec<String> = Vec::new();
     println!();
     if let Err(e) = build_world_lut(archive, &world) { errors.push(e); }
+    if let Err(e) = build_room_lut(archive, &room_m) { errors.push(e); }
     if let Err(e) = build_model_lut(archive, &model_m) { errors.push(e); }
     if let Err(e) = build_creature_lut(archive, &creature_set) { errors.push(e); }
     if let Err(e) = build_item_lut(archive, rows, &item_set, args) { errors.push(e); }
@@ -1525,6 +1544,16 @@ fn main() {
         };
         if args.dry_run { print_plan(&archive, "table", &[m.index]); return; }
         if let Err(e) = build_world_lut(&archive, &m) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.room_lut {
+        let m = match table_match(&archive, manifest::ROOM_LUT_FILE_INDEX, "Room LUT") {
+            Ok(m) => m,
+            Err(e) => { eprintln!("{}", e); std::process::exit(1); }
+        };
+        if args.dry_run { print_plan(&archive, "table", &[m.index]); return; }
+        if let Err(e) = build_room_lut(&archive, &m) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
 

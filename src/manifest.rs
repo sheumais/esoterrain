@@ -238,6 +238,7 @@ pub struct TableMatch {
 
 pub const TABLE_HIGH: u32 = 0x6000_0000;
 pub const WORLD_LUT_FILE_INDEX: u32 = 0x3C;
+pub const ROOM_LUT_FILE_INDEX: u32 = 0x5C;
 pub const MODEL_LIST_FILE_INDEX: u32 = 0x145;
 
 pub fn filter_table_manifest(entries: &[MnfFileEntry], target_file_index: u32) -> Option<TableMatch> {
