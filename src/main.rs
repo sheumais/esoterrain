@@ -23,6 +23,7 @@ mod model_summary;
 mod terrain_layers;
 mod find_ids;
 mod mnf_diff;
+mod invisible_walls;
 
 use landfile::{fixed_channel_range, save_rgb_from_channels, LandFile, RawBigImage, RawTile};
 use archive::Archive;
@@ -93,6 +94,9 @@ struct Args {
     find: Option<find_ids::Opts>,
     diff_mnf: Option<String>,
     diff_all_types: bool,
+    invisible_walls: bool,
+    wall_texture: u32,
+    no_water_borders: bool,
 }
 
 fn parse_int_arg(s: &str) -> u32 {
@@ -297,6 +301,10 @@ Options:\n  \
 --terrain-layer-id <kind>:<id>[,...]  With --terrain-layers: only write these ids (implies a split for their kinds)
 --world-model-lut    For EVERY world: export its placement files and write luts/worlds/world_0x<id>.csv\n  \
                        (model_id,x,y,z; sorted; from the world placement file only). Each placement file is read once.\n \
+--invisible-walls    Find every placed model with the invisible wall diffuse texture, export them, and write their positions and
+                       rotations in every world, grouped by zone id -> export/invisible_walls/. --cell-size/--noesis/--dry-run apply\n \
+--wall-texture <n>   With --invisible-walls: MNF index of the diffuse .dds (default 1046383)\n \
+--no-water-borders   With --invisible-walls: do not write the borders between touching water bodies of different layer ids (Data/WaterBorders_NN.lua, water_borders.csv)\n \
 --diff-mnf <old.mnf> Compare --mnf (the new one) with an older .mnf (or its eso_mnf.csv dump) and export every file whose Hash + Size was not in the old one;\n                       archive 0 is ignored. Written to export/mnf_diff/files/, plus export/mnf_diff/diff.csv listing them.\n                       --oodle/--dry-run apply (--dry-run only prints the counts)\n                       Only model/artwork entries (Unk1 == 0) are kept; cell, terrain, placement and table files are left out unless --diff-all-types is given. Models (.gr2) are named after their mesh instead of their index\n \
 --model-summary      Read every luts/worlds/world_0x<id>.csv and write luts/model_usage_summary.csv (each model: total count, worlds it appears in)\n                       and luts/model_manifest_entries.csv (the raw manifest line(s) for each model). Also runs automatically after --world-model-lut / --all-luts\n \
 --worlds <list>      With --world-model-lut: only these worlds (comma-separated, hex or decimal)\n \
@@ -359,6 +367,9 @@ fn parse_args() -> Args {
     let mut find = find_ids::Opts::default();
     let mut diff_mnf: Option<String> = None;
     let mut diff_all_types = false;
+    let mut invisible = false;
+    let mut wall_texture = invisible_walls::DEFAULT_TEXTURE_INDEX;
+    let mut no_water_borders = false;
 
     let mut i = 0;
     while i < raw.len() {
@@ -467,6 +478,9 @@ fn parse_args() -> Args {
                 }
             }
             "--diff-all-types" => diff_all_types = true,
+            "--invisible-walls" => invisible = true,
+            "--no-water-borders" => no_water_borders = true,
+            "--wall-texture" => { i += 1; wall_texture = parse_int_arg(raw.get(i).expect("--wall-texture needs an MNF index")); }
             "--diff-mnf" => {
                 i += 1;
                 diff_mnf = Some(raw.get(i).cloned().expect("--diff-mnf needs the path of the old .mnf"));
@@ -561,7 +575,7 @@ fn parse_args() -> Args {
         i += 1;
     }
 
-    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || room_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() {
+    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || room_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() || invisible {
         0
     } else {
         let world_str: &String = match positional.len() {
@@ -627,6 +641,9 @@ fn parse_args() -> Args {
         find: if find_on { Some(find) } else { None },
         diff_mnf,
         diff_all_types,
+        invisible_walls: invisible,
+        wall_texture,
+        no_water_borders,
     }
 }
 
@@ -1057,6 +1074,41 @@ fn run_terrain_textures(archive: &Archive, rows: &model_export::RowMap, args: &A
     Ok(())
 }
 
+fn run_invisible_walls(archive: &Archive, rows: &model_export::RowMap, cache: &model_export::ReadCache, args: &Args) -> Result<(), String> {
+    let zone_names = lang_group(archive, worldlut::ZONE_NAME_GROUP);
+    let out_dir = Path::new(FINAL_EXPORT_DIR).join("invisible_walls");
+    let models_dir = out_dir.join("models");
+    let opts = model_export::Options {
+        archive,
+        manifest: rows,
+        cache,
+        out_root: &models_dir,
+        dry_run: args.dry_run,
+        noesis: &args.noesis,
+    };
+    // Water bodies (terrain layer table 0x44 kind 6 + surface table 0x45), for the water borders. Not fatal if missing.
+    let water_tables = if args.no_water_borders || args.dry_run {
+        None
+    } else {
+        let layers = table_match(archive, terrain_layers::TERRAIN_LAYER_FILE_INDEX, "terrain layer table")
+            .and_then(|t| table_bytes(archive, &t, "Terrain layer"));
+        let surface = surface_map(archive);
+        match layers {
+            Ok(d) if !surface.is_empty() => Some((d, surface)),
+            Ok(_) => { eprintln!("Warning: surface table (0x45) is not available; no water borders."); None }
+            Err(e) => { eprintln!("Warning: {}; no water borders.", e); None }
+        }
+    };
+    invisible_walls::run(&invisible_walls::RunArgs {
+        texture_index: args.wall_texture,
+        cell_size: args.cell_size,
+        out_dir: &out_dir,
+        world_lut: Path::new(invisible_walls::DEFAULT_WORLD_LUT), // luts/worlds_lut.csv
+        zone_names: &zone_names,
+        water: water_tables.as_ref().map(|(d, s)| (d.as_slice(), s)),
+    }, &opts)
+}
+
 /// `--diff-mnf <old.mnf>`: every entry of the current MNF (--mnf) whose hash + size does not occur in the old
 /// MNF (or its CSV dump), except those in archive 0 and, unless --diff-all-types, those that are not model/artwork
 /// entries (Unk1 != 0). They are written one by one to export/mnf_diff/files/<index>.<ext> (.gr2 models: <mesh name>.gr2)
@@ -1281,6 +1333,11 @@ fn main() {
 
     if args.world_model_lut {
         if let Err(e) = run_world_model_lut(&archive, &args) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.invisible_walls {
+        if let Err(e) = run_invisible_walls(&archive, &rows, &cache, &args) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
 
