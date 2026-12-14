@@ -315,7 +315,7 @@ BAKED_MODELS_DIR = @MODELS_ABS@
 
 # ---- knobs ---------------------------------------------------------------------------------
 SOURCE_Y_UP = True       # game data is Y-up;
-EULER_ORDER = 'XYZ'      # rotation order of rot_x/rot_y/rot_z (radians)
+EULER_ORDER = 'ZXY'      # rot_z applied first, then rot_x, then rot_y (R = Ry*Rx*Rz, same as the addon's placementMatrix); angles in radians
 UNIT_SCALE = 1.0         # multiply positions and instance size
 SHOW_WATER = True        # build the flat water/lava planes (only present when exported with --scene-water)
 WATER_Y_OFFSET = 0.0     # raise (+) or lower (-) every water plane, in game units, e.g. to stop it z-fighting with terrain
@@ -994,4 +994,4 @@ for it in items:
     row_d = max(row_d, it['d'])
 
 print('Laid out %d model(s); %d have several versions stacked vertically.' % (len(items), sum(1 for it in items if len(it['versions']) > 1)))
-"#;
+"#;

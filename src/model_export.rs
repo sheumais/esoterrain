@@ -994,6 +994,38 @@ fn materials_from_triples(blob: &[u8]) -> Vec<MatDef> {
 }
 
 
+const PLACEHOLDER_TEXTURE: &str = "missing_texture.png";
+
+/// Purple/black checkerboard used for models that reference no texture at all.
+fn placeholder_image() -> image::RgbaImage {
+    image::RgbaImage::from_fn(64, 64, |x, y| {
+        if ((x / 8) + (y / 8)) % 2 == 0 {
+            image::Rgba([255, 0, 255, 255])
+        } else {
+            image::Rgba([0, 0, 0, 255])
+        }
+    })
+}
+
+/// One texture-less material per distinct material in the .gr2 (or a single one if the groups can't be read),
+/// so `finish_obj` can still match faces to materials and give them the placeholder.
+fn placeholder_materials(blob: &[u8]) -> Vec<MatDef> {
+    let mut out: Vec<MatDef> = Vec::new();
+    if let Some(groups) = tri_material_groups(blob) {
+        for g in groups {
+            if out.iter().any(|m| m.key == g.mat_key) {
+                continue;
+            }
+            let name = if g.mat_name.is_empty() { format!("material{}", out.len()) } else { g.mat_name.clone() };
+            out.push(MatDef { name, maps: Vec::new(), alpha: AlphaMode::None, key: g.mat_key });
+        }
+    }
+    if out.is_empty() {
+        out.push(MatDef { name: "material0".to_string(), maps: Vec::new(), alpha: AlphaMode::None, key: (u32::MAX, 0) });
+    }
+    out
+}
+
 struct MatPng {
     name: String,
     png: [Option<String>; 3],
@@ -1624,17 +1656,25 @@ pub fn run_with_textures(model_fi: u32, tex: Option<[u32; 3]>, skel: Option<u32>
     let blob_rc = o.cache.get(o.archive, model.index)
         .map_err(|e| format!("Model file (Index {}) could not be read: {}", model.index, e))?;
     let blob: &[u8] = &blob_rc;
-    if tex.is_none() && texture_refs(blob).is_empty() {
-        return Err(format!(
-            "No texture reference records found in model Index {}. Is this a model .gr2 with the usual header table?",
-            model.index
-        ));
-    }
+    let no_refs = tex.is_none() && texture_refs(blob).is_empty();
+    let mut placeholder = false;
     let mats: Vec<MatDef> = match parse_materials_with(blob, tex) {
         Some(m) => m,
+        None if no_refs => {
+            eprintln!("  Warning: model Index {} has no texture references; using a purple/black placeholder texture.", model.index);
+            placeholder = true;
+            placeholder_materials(blob)
+        }
         None => {
             eprintln!("  Warning: could not read the material table of this .gr2; guessing material groups from the texture records (3 maps per material).");
-            materials_from_triples(blob)
+            let m = materials_from_triples(blob);
+            if m.is_empty() {
+                eprintln!("  Warning: no texture records either; using a purple/black placeholder texture.");
+                placeholder = true;
+                placeholder_materials(blob)
+            } else {
+                m
+            }
         }
     };
     report_duplicate_material_names(&mats);
@@ -1742,6 +1782,20 @@ pub fn run_with_textures(model_fi: u32, tex: Option<[u32; 3]>, skel: Option<u32>
                 eprintln!("  slot {}: 0x{:08X} (Index {}) could not be read: {}", slot, fi, row.index, e);
                 missing += 1;
             }
+        }
+    }
+
+    if placeholder {
+        let name = PLACEHOLDER_TEXTURE;
+        match placeholder_image().save(out_dir.join(name)) {
+            Ok(()) => {
+                for m in mat_png.iter_mut() {
+                    if m.png[0].is_none() {
+                        m.png[0] = Some(name.to_string());
+                    }
+                }
+            }
+            Err(e) => eprintln!("  Warning: could not write placeholder texture {}: {}", name, e),
         }
     }
 

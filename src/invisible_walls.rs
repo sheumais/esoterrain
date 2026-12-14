@@ -2002,6 +2002,10 @@ struct ModelRecord {
     wall_other_slot: bool,
     /// One of the model's strings is a path containing `collision\invisible`. This is what makes it a wall.
     invisible: bool,
+    /// The model refers to no texture at all (no texture records, no material maps), is readable (not compressed)
+    /// and has a mesh/node name containing "CLN".
+    /// Such models are treated as walls too: with nothing to draw, they are collision volumes.
+    untextured: bool,
     /// Mesh/node names from the `|`-separated node paths, in file order.
     mesh_names: Vec<String>,
     /// A mesh name marks the volume as blocking line of sight / the camera only (see `LOS_ONLY_MARKERS`).
@@ -2111,13 +2115,19 @@ fn mesh_names_of(strings: &[String]) -> Vec<String> {
     names
 }
 
+/// A collision-volume name: starts with `CLN` or has a `_CLN` part, any case (CLN_INV_CldCrv003, CLN_INV_NoLOSonly001).
+fn is_cln_name(s: &str) -> bool {
+    let up = s.to_ascii_uppercase();
+    up.starts_with("CLN") || up.contains("_CLN")
+}
+
 /// A path under the `collision\invisible` art folder (either slash, any case).
 fn is_invisible_path(s: &str) -> bool {
     s.to_ascii_lowercase().replace('\\', "/").contains("collision/invisible")
 }
 
 fn scan_model(id: u32, mnf_index: u32, blob: &[u8], wall_diffuse: bool, wall_other_slot: bool, pool: &mut StringPool) -> ModelRecord {
-    let slots = model_export::parse_materials(blob)
+    let slots: Vec<(String, u32)> = model_export::parse_materials(blob)
         .map(|mats| {
             mats.iter()
                 .flat_map(|m| m.maps.iter())
@@ -2126,7 +2136,28 @@ fn scan_model(id: u32, mnf_index: u32, blob: &[u8], wall_diffuse: bool, wall_oth
         })
         .unwrap_or_default();
     let strings = extract_strings(blob);
-    let mesh_names = mesh_names_of(&strings);
+    let mut mesh_names = mesh_names_of(&strings);
+    // Some models store their names as plain strings (e.g. "CLN_INV_CldCrv003"), not as `|`-separated node paths.
+    // Collect every string (or `|` part) that looks like a CLN name and put those first so they label the wall.
+    let mut cln_names: Vec<String> = Vec::new();
+    for s in &strings {
+        for part in s.split('|').filter(|p| !p.is_empty()) {
+            if is_cln_name(part) && !cln_names.iter().any(|n| n == part) {
+                cln_names.push(part.to_string());
+            }
+        }
+    }
+    let has_cln = !cln_names.is_empty();
+    if !cln_names.is_empty() {
+        mesh_names.retain(|n| !cln_names.contains(n));
+        cln_names.extend(mesh_names.drain(..));
+        mesh_names = cln_names;
+    }
+    let compressed = granny_sections_compressed(blob);
+    let texture_indices: BTreeSet<u32> = model_export::texture_refs(blob).iter().copied().collect();
+    // Compressed sections hide the texture records, so "no references" proves nothing there.
+    // Extra check: some name in the file must be a CLN name (collision volumes are named like CLN_INV_...).
+    let untextured = texture_indices.is_empty() && slots.is_empty() && compressed != Some(true) && has_cln;
     ModelRecord {
         id,
         mnf_index,
@@ -2134,10 +2165,11 @@ fn scan_model(id: u32, mnf_index: u32, blob: &[u8], wall_diffuse: bool, wall_oth
         wall_diffuse,
         wall_other_slot,
         invisible: strings.iter().any(|s| is_invisible_path(s)),
+        untextured,
         los_only: mesh_names.iter().any(|n| is_los_only(n)),
         mesh_names,
-        compressed: granny_sections_compressed(blob),
-        texture_indices: model_export::texture_refs(blob).iter().copied().collect(),
+        compressed,
+        texture_indices,
         slots,
         strings: strings.iter().map(|s| pool.intern(s)).collect(),
     }
@@ -2175,7 +2207,7 @@ fn write_model_csvs(dir: &Path, scan: &ModelScan, insts: &[Instance]) -> Result<
     recs.sort_by_key(|r| r.id);
 
     let mut meta = String::from(
-        "model_id,mnf_index,bytes,placements,worlds,wall_texture_diffuse,wall_texture_other_slot,collision_dir_texture,los_only,\
+        "model_id,mnf_index,bytes,placements,worlds,wall_texture_diffuse,wall_texture_other_slot,collision_dir_texture,untextured,los_only,\
          sections_compressed,mesh_names,texture_paths,other_paths,texture_slots,texture_file_indices\n",
     );
     let mut strs = String::from("model_id,kind,string\n");
@@ -2211,7 +2243,7 @@ fn write_model_csvs(dir: &Path, scan: &ModelScan, insts: &[Instance]) -> Result<
         };
         let _ = writeln!(
             meta,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.id,
             r.mnf_index,
             r.bytes,
@@ -2220,6 +2252,7 @@ fn write_model_csvs(dir: &Path, scan: &ModelScan, insts: &[Instance]) -> Result<
             r.wall_diffuse,
             r.wall_other_slot,
             collision,
+            r.untextured,
             r.los_only,
             compressed,
             csv_field(&names.join(";")),
@@ -2255,6 +2288,7 @@ fn find_models(archive: &Archive, rows: &model_export::RowMap, ids: &BTreeSet<u3
     let mut found = BTreeSet::new();
     let mut other_slot = Vec::new();
     let mut compressed = Vec::new();
+    let mut untextured: Vec<u32> = Vec::new();
     let mut failed = 0usize;
     let mut scan = ModelScan { records: Vec::new(), pool: StringPool::default() };
     archive.read_each(&wanted, |e, data| {
@@ -2264,7 +2298,10 @@ fn find_models(archive: &Archive, rows: &model_export::RowMap, ids: &BTreeSet<u3
                 // Only for the informational CSV columns; a model is a wall if it has a collision\invisible path.
                 let (diffuse, referenced) = fi.map_or((false, false), |fi| uses_texture(&blob, fi));
                 let rec = scan_model(*id, e.index, &blob, diffuse, referenced && !diffuse, &mut scan.pool);
-                if rec.invisible {
+                if rec.untextured && !rec.invisible {
+                    untextured.push(*id);
+                }
+                if rec.invisible || rec.untextured {
                     found.insert(*id);
                 } else if rec.compressed == Some(true) {
                     compressed.push(*id);
@@ -2279,6 +2316,10 @@ fn find_models(archive: &Archive, rows: &model_export::RowMap, ids: &BTreeSet<u3
     });
     if failed > 0 {
         eprintln!("Warning: {} model(s) could not be read, so they were not checked.", failed);
+    }
+    if !untextured.is_empty() {
+        untextured.sort_unstable();
+        println!("{} model(s) have no `collision\\invisible` path but no texture and a CLN mesh name; treated as walls: {:?}", untextured.len(), untextured);
     }
     if !other_slot.is_empty() {
         eprintln!("Note: {} model(s) use the given wall texture only in a non-diffuse slot (see model_meta.csv).", other_slot.len());
@@ -2540,9 +2581,9 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
         scan.records.len(),
         a.out_dir.display()
     );
-    println!("{} model(s) have a collision\\invisible path: {:?}", found.len(), found);
+    println!("{} wall model(s) (collision\\invisible path or no texture): {:?}", found.len(), found);
     if found.is_empty() {
-        return Err("No placed model has a collision\\invisible path; no wall data written.".to_string());
+        return Err("No placed model has a collision\\invisible path or is an untextured CLN model; no wall data written.".to_string());
     }
     if o.dry_run {
         println!("Dry run: no models exported; only the model CSVs were written.");
@@ -2554,7 +2595,7 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
     let wall_pngs: HashMap<u32, HashSet<String>> = scan
         .records
         .iter()
-        .filter(|r| r.invisible)
+        .filter(|r| r.invisible || r.untextured)
         .map(|r| {
             let pngs = r
                 .slots
@@ -2569,7 +2610,7 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
     let labels: HashMap<u32, Label> = scan
         .records
         .iter()
-        .filter(|r| r.invisible)
+        .filter(|r| r.invisible || r.untextured)
         .map(|r| (r.id, Label { name: r.mesh_names.first().cloned().unwrap_or_default(), los: r.los_only }))
         .collect();
     let los_models: Vec<u32> = found.iter().copied().filter(|id| labels.get(id).map_or(false, |l| l.los)).collect();
