@@ -1,0 +1,167 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PSB2 Preview</title>
+<meta name="claude:search" content="A particle effect previewer for .psb2 files and .dds textures. Load files, orbit the effect, and tune each emitter with sliders. A dark stage with a side panel of controls.">
+<style>
+:root{--bg:#e9ecf2;--ink:#1b2233;--line:#bcc3d3;--hi:#3550c8;color-scheme:light dark;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#171c2a;--ink:#e3e7f2;--line:#353d54;--hi:#9db0ff}}
+:root[data-theme=dark]{--bg:#171c2a;--ink:#e3e7f2;--line:#353d54;--hi:#9db0ff}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif;display:flex;flex-wrap:wrap}
+canvas{flex:999 1 420px;height:100%;min-height:60vh;min-width:0;touch-action:none;background:#20242e}
+aside{flex:1 1 300px;height:100%;overflow:auto;padding:14px}
+h1{font-size:20px;margin:0 0 8px}label{display:block;margin:6px 0}
+input[type=range]{width:100%;accent-color:var(--hi)}
+input[type=file]{max-width:100%}
+details{border-top:1px solid var(--line);padding:8px 0}summary{cursor:pointer;font-weight:600}
+select,button{font:inherit;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:3px 8px}
+textarea{width:100%;height:120px}small{display:block;overflow-wrap:anywhere}
+</style></head><body>
+<canvas id="c" aria-label="Effect preview, drag to orbit, scroll to zoom"></canvas>
+<aside><h1>PSB2 preview</h1>
+<label>Effect (.psb2)<input id="fx" type="file" accept=".psb2"></label>
+<label>Textures (.dds, select several)<input id="tx" type="file" accept=".dds,.xv4" multiple></label>
+<small id="msg">Load an effect, then its textures. Files stay in your browser. Missing textures show as soft dots.</small>
+<label>Backdrop <input id="bg" type="color" value="#20242e"></label>
+<div id="list"></div>
+<p><button id="copy">Show my settings</button></p><textarea id="out" hidden></textarea>
+<small>Speed, vertical pull, spawn shape, colours and blend come from the file (some are guesses). Lifetime (byte 384) and size (byte 380) are probable readings. Rate is not decoded: set it by eye. Frame rate (byte 536) is a probable reading. Meshes are not drawn, and trails show as sprites.</small>
+</aside>
+<script>
+const $=i=>document.getElementById(i),cv=$('c'),gl=cv.getContext('webgl',{premultipliedAlpha:false});
+let emitters=[],tex={},yaw=.5,pitch=.25,dist=6,target=0;
+const base=p=>p.split(/[\\/]/).pop().toLowerCase();
+function parse(buf){
+ const d=new DataView(buf),u=o=>d.getUint32(o,true),f=o=>d.getFloat32(o,true);
+ const str=(o,n)=>{let s='';for(let i=o;i<o+n&&d.getUint8(i);i++)s+=String.fromCharCode(d.getUint8(i));return s};
+ if(str(0,4)!=='PSB2')throw Error('This is not a PSB2 file.');
+ let o=26;while(u(o)!==0x00425350)o+=8+u(o+4);
+ const end=o+64+u(o+8),out=[];
+ for(let r=o+64;r<end;){const len=u(r+256);if(len<272)throw Error('Damaged record.');
+  if(len>=2368){const v=a=>[f(r+a),f(r+a+4),f(r+a+8)],frames=[];
+   for(let k=0,s=r+272+u(r+572);k<u(r+564);k++,s+=288)frames.push({mesh:u(s)===2,name:base(str(s+4,260)),uv:[0,4,8,12].map(a=>f(s+264+a))});
+   out.push({name:str(r,256),frames,colors:[288,304,320,336].map(v),additive:u(r+540)===6,trail:d.getUint8(r+505)===2,
+    shape:d.getUint8(r+504),fileFps:f(r+536),speed:f(r+372),pull:f(r+480),spawn:v(484),raw:Object.fromEntries([380,384,388,456,460,464,476].map(a=>[a,f(r+a)]))})}
+  r+=len}
+ return out}
+// Spawn shape (byte 504), fitted to the files' bounding boxes. Returns a start position; y is up.
+const SHAPES={0:'box',1:'sphere',3:'disc / column',4:'box',5:'sphere',7:'disc / column',8:'point',10:'sphere cap'};
+function born(shape,[a,b,c]){
+ const R=()=>Math.random()*2-1,T=Math.random()*6.283;
+ if(shape===8)return[0,0,0];
+ if(shape===1||shape===5){let x,y,z;do{x=R();y=R();z=R()}while(x*x+y*y+z*z>1);return[x*a,y*c,z*b]}
+ if(shape===3||shape===7){const r=Math.sqrt(Math.random());return[r*Math.cos(T)*a,Math.random()*b,r*Math.sin(T)*c]}
+ if(shape===10){const lo=Math.cos(Math.min(360,c)*Math.PI/360),y=lo+Math.random()*(1-lo),r=Math.sqrt(1-y*y),p=Math.random()*b*Math.PI/180;return[a*r*Math.cos(p),a*y,a*r*Math.sin(p)]}
+ return[R()*a/2,R()*c/2,R()*b/2]}
+const reach=e=>e.shape===8?0:e.shape===10?Math.abs(e.spawn[0]):Math.max(...e.spawn.map(Math.abs));
+function dds(buf){
+ let b=new Uint8Array(buf),s=0;while(s<16&&!(b[s]===68&&b[s+1]===68&&b[s+2]===83))s++;
+ b=b.slice(s);const d=new DataView(b.buffer),u=o=>d.getUint32(o,true);
+ if(u(0)!==0x20534444)throw Error('not a DDS');
+ const h=u(12),w=u(16),flags=u(80);let four=String.fromCharCode(...b.slice(84,88)),off=128;
+ if(four==='DX10'){off=148;four={71:'DXT1',74:'DXT3',77:'DXT5',80:'ATI1',83:'ATI2'}[u(128)]||'DX10 format '+u(128)}
+ const px=new Uint8Array(w*h*4);
+ const ramp=p=>{const a=b[p],c=b[p+1],t=[a,c];for(let i=1;i<(a>c?7:5);i++)t.push(((a>c?7-i:5-i)*a+i*c)/(a>c?7:5));if(a<=c)t.push(0,255);
+  let bits=0n;for(let i=7;i>1;i--)bits=bits<<8n|BigInt(b[p+i]);return i=>t[Number(bits>>BigInt(3*i)&7n)]};
+ if(flags&4){
+  const size={DXT1:8,DXT3:16,DXT5:16,ATI1:8,BC4U:8,ATI2:16,BC5U:16}[four];if(!size)throw Error('unsupported '+four);
+  for(let y=0;y<h;y+=4)for(let x=0;x<w;x+=4,off+=size){
+   let col,al,g;const one=size===8&&four!=='DXT1',two=four==='ATI2'||four==='BC5U';
+   if(one||two){al=ramp(off);if(two)g=ramp(off+8)}else{
+    const c=four==='DXT1'?off:off+8,a=d.getUint16(c,true),z=d.getUint16(c+2,true);
+    const rgb=v=>[(v>>11)*255/31,(v>>5&63)*255/63,(v&31)*255/31,255],p=rgb(a),q=rgb(z),mix=(m,n)=>p.map((v,i)=>(v*m+q[i]*n)/(m+n));
+    const t=a>z||four!=='DXT1'?[p,q,mix(2,1),mix(1,2)]:[p,q,mix(1,1),[0,0,0,0]],bits=u(c+4);
+    col=i=>t[bits>>>2*i&3];if(four==='DXT5')al=ramp(off)}
+   for(let i=0;i<16;i++){const X=x+i%4,Y=y+(i>>2);if(X>=w||Y>=h)continue;
+    let p;if(one){const v=al(i);p=[v,v,v,255]}else if(two){const v=al(i);p=[v,v,v,g(i)]}else{p=col(i).slice();
+     if(al)p[3]=al(i);if(four==='DXT3')p[3]=(b[off+(i>>1)]>>4*(i&1)&15)*17}
+    px.set(p,(Y*w+X)*4)}}
+ }else{
+  const n=u(88)/8,masks=[92,96,100,104].map(u),lum=flags&0x20000,alphaOnly=flags&2;
+  for(let i=0;i<w*h;i++){let v=0;for(let k=0;k<n;k++)v+=b[off+i*n+k]*256**k;
+   const c=masks.map(m=>{if(!m)return null;let sh=0;while(!(m>>>sh&1))sh++;return((v&m)>>>sh)*255/(m>>>sh)});
+   px.set(alphaOnly?[255,255,255,c[3]??255]:[c[0]??0,lum?c[0]:c[1]??0,lum?c[0]:c[2]??0,c[3]??255],i*4)}}
+ let opaque=true;for(let i=3;i<px.length;i+=4)if(px[i]<250){opaque=false;break}
+ if(opaque)for(let i=0;i<px.length;i+=4)px[i+3]=Math.max(px[i],px[i+1],px[i+2]);
+ return{w,h,px}}
+function texture(w,h,px){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,px);
+ for(const k of[gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,k,gl.CLAMP_TO_EDGE);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);return t}
+const dot=new Uint8Array(64*64*4);for(let i=0;i<4096;i++){const r=Math.hypot(i%64-31.5,(i>>6)-31.5)/32;dot.set([255,255,255,255*Math.max(0,1-r)**2],i*4)}
+const pr=gl.createProgram();
+[[gl.VERTEX_SHADER,'attribute vec4 p,c;attribute vec2 t;varying vec4 C;varying vec2 T;void main(){gl_Position=p;C=c;T=t;}'],
+ [gl.FRAGMENT_SHADER,'precision mediump float;uniform sampler2D s;varying vec4 C;varying vec2 T;void main(){gl_FragColor=texture2D(s,T)*C;}']].forEach(([k,src])=>{const s=gl.createShader(k);gl.shaderSource(s,src);gl.compileShader(s);gl.attachShader(pr,s)});
+gl.linkProgram(pr);gl.useProgram(pr);gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+[['p',4,0],['c',4,16],['t',2,32]].forEach(([n,s,o])=>{const l=gl.getAttribLocation(pr,n);gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,s,gl.FLOAT,false,40,o)});
+const soft=texture(64,64,dot);
+function panel(){
+ $('list').textContent='';
+ // Emitters that match in everything the preview reads share one set of controls.
+ const sets=new Map();
+ for(const e of emitters){const k=JSON.stringify([e.shape,e.trail,e.additive,e.speed,e.pull,e.spawn,e.colors,e.frames,e.fileFps,e.raw]);
+  if(!sets.has(k))sets.set(k,[]);sets.get(k).push(e)}
+ for(const set of sets.values()){
+  const e=set[0],box=document.createElement('details');box.open=sets.size<4;
+  const share=()=>{for(const m of set.slice(1))for(const k of['on','additive','life','rate','size','fps','speed','pull','bright','from'])m[k]=e[k]};
+  box.addEventListener('input',share);box.addEventListener('change',share);
+  const sum=document.createElement('summary');const stem=m=>m.name.replace(/[_ ]?\d+$/,''),title=set.length<2?e.name:set.every(m=>stem(m)===stem(e))?`${stem(e)} ×${set.length}`:`${e.name} + ${set.length-1} more`;
+  sum.title=set.map(m=>m.name).join(', ');sum.textContent=`${title} · ${SHAPES[e.shape]||'shape '+e.shape}${e.trail?' (trail)':''}`;box.append(sum);
+  const add=(text,el)=>{const l=document.createElement('label');l.append(text+' ',el);box.append(l);return el};
+  const check=(text,key)=>{const i=document.createElement('input');i.type='checkbox';i.checked=e[key];i.onchange=()=>e[key]=i.checked;add(text,i)};
+  const slider=(text,get,set,max)=>{const i=document.createElement('input'),o=document.createElement('output');i.type='range';i.min=text==='Vertical pull'?-max:0;i.max=max;i.step=max/400;i.value=get();o.value=(+get()).toFixed(2);
+   i.oninput=()=>{set(+i.value);o.value=(+i.value).toFixed(2)};add(text,o).parentNode.append(i);return i};
+  check('Visible','on');check('Additive','additive');
+  for(const[text,key,max]of[['Lifetime (s)','life',10],['Rate per second','rate',100],['Particle size','size',5]]){
+   const s=slider(text,()=>e[key],v=>e[key]=v,Math.max(max,e[key]*2)),sel=document.createElement('select');
+   sel.add(new Option('set by slider',''));for(const a in e.raw)sel.add(new Option(`byte ${a} = ${+e.raw[a].toFixed(3)}`,a));
+   sel.onchange=()=>{if(sel.value){e[key]=Math.abs(e.raw[sel.value]);s.value=e[key];s.previousElementSibling.value=e[key].toFixed(2)}e.from[key]=sel.value};
+   add('Try from file',sel)}
+  if(e.frames.length>1)slider(`Frames per second${e.fileFps>0?` (file: ${+e.fileFps.toFixed(1)})`:''}`,()=>e.fps,v=>e.fps=v,Math.max(60,e.fps*2));
+  slider('Speed',()=>e.speed,v=>e.speed=v,Math.max(10,e.speed*2));
+  slider('Vertical pull',()=>e.pull,v=>e.pull=v,Math.max(10,Math.abs(e.pull)*2));
+  slider('Brightness',()=>e.bright,v=>e.bright=v,3);
+  const s=document.createElement('small');s.textContent='Textures: '+[...new Set(e.frames.map(f=>f.name))].join(', ');box.append(s);
+  $('list').append(box)}}
+$('fx').onchange=async ev=>{const file=ev.target.files[0];if(!file)return;
+ try{emitters=parse(await file.arrayBuffer());
+  for(const e of emitters)Object.assign(e,{on:true,life:e.raw[384]>0?e.raw[384]:1.5,rate:e.speed||reach(e)?20:3,size:e.raw[380]>0?e.raw[380]:.5,fps:0,bright:1,parts:[],acc:0,from:{}});
+  for(const e of emitters){const once=e.frames.length/e.life;e.fps=e.fileFps>0&&e.fileFps<once?e.fileFps:once}
+  dist=Math.min(40,Math.max(4,...emitters.map(e=>e.speed*2+reach(e)*2)))||6;
+  $('msg').textContent=`${file.name}: ${emitters.length} emitters. Now load its textures.`;panel()}
+ catch(x){$('msg').textContent=x.message+' Choose a .psb2 export.'}};
+$('tx').onchange=async ev=>{const bad=[];for(const f of ev.target.files){try{const i=dds(await f.arrayBuffer());tex[f.name.toLowerCase()]=texture(i.w,i.h,i.px)}catch(x){bad.push(f.name+': '+x.message)}}
+ const miss=[...new Set(emitters.flatMap(e=>e.frames.filter(f=>!f.mesh&&!tex[f.name]).map(f=>f.name)))];
+ $('msg').textContent=(miss.length?'Still missing: '+miss.join(', '):'All textures matched by name.')+(bad.length?' Could not read '+bad.join('; '):'')};
+$('copy').onclick=()=>{const o=$('out');o.hidden=false;o.value=JSON.stringify(emitters.map(e=>({name:e.name,life:e.life,rate:e.rate,size:e.size,fps:e.fps,speed:e.speed,pull:e.pull,bytes:e.from})),null,1);o.select()};
+let last;
+cv.onpointerdown=e=>{last=e;cv.setPointerCapture(e.pointerId)};cv.onpointerup=()=>last=null;
+cv.onpointermove=e=>{if(!last)return;yaw+=(e.clientX-last.clientX)*.01;pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-last.clientY)*.01));last=e};
+cv.onwheel=e=>{e.preventDefault();dist*=Math.exp(e.deltaY*.001)};
+let then=performance.now();
+function frame(now){
+ const dt=Math.min(.05,(now-then)/1000);then=now;
+ const W=cv.clientWidth,H=cv.clientHeight;if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H}
+ const bg=$('bg').value.match(/\w\w/g).map(x=>parseInt(x,16)/255);
+ gl.viewport(0,0,W,H);gl.clearColor(...bg,1);gl.clear(gl.COLOR_BUFFER_BIT);gl.enable(gl.BLEND);
+ const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+ for(const e of emitters){
+  for(e.acc+=e.rate*dt;e.acc>=1;e.acc--){if(e.parts.length>1500)continue;
+   const z=Math.random()*2-1,a=Math.random()*6.283,r=Math.sqrt(1-z*z),v=e.speed*(.5+Math.random()/2);
+   e.parts.push({age:0,p:born(e.shape,e.spawn),v:[r*Math.cos(a)*v,z*v,r*Math.sin(a)*v]})}
+  e.parts=e.parts.filter(p=>(p.age+=dt)<e.life);
+  for(const p of e.parts){p.v[1]+=e.pull*dt;for(let i=0;i<3;i++)p.p[i]+=p.v[i]*dt}
+  if(!e.on||!e.frames.length)continue;
+  gl.blendFunc(gl.SRC_ALPHA,e.additive?gl.ONE:gl.ONE_MINUS_SRC_ALPHA);
+  const groups=new Map();
+  for(const p of e.parts){const t=p.age/e.life,f=e.frames[(p.age*e.fps|0)%e.frames.length];if(f.mesh)continue;
+   const[x,y,z]=p.p,X=x*cy+z*sy,Z=-x*sy+z*cy,Y=y*cp-Z*sp,depth=dist-(y*sp+Z*cp);if(depth<.1)continue;
+   const c=t*3,i=Math.min(2,c|0),col=e.colors[i].map((v,k)=>(v+(e.colors[i+1][k]-v)*(c-i))*e.bright),alpha=Math.min(1,t*8,(1-t)*3);
+   let g=groups.get(f.name);if(!g)groups.set(f.name,g=[]);
+   const h=e.size/2,[u0,v0,u1,v1]=f.uv;
+   for(const[dx,dy,U,V]of[[-h,h,u0,v0],[h,h,u1,v0],[-h,-h,u0,v1],[-h,-h,u0,v1],[h,h,u1,v0],[h,-h,u1,v1]])
+    g.push((X+dx)*2*H/W,(Y+dy)*2,0,depth,...col,alpha,U,V)}
+  for(const[name,g]of groups){gl.bindTexture(gl.TEXTURE_2D,tex[name]||soft);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(g),gl.STREAM_DRAW);gl.drawArrays(gl.TRIANGLES,0,g.length/10)}}
+ requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+</script></body></html>

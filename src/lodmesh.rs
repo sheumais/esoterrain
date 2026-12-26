@@ -58,6 +58,9 @@ const VERTEX_SIZE: usize = 8;
 pub const GRID: usize = 65;
 /// Heightmap samples per cell (64 quads, 65 samples).
 const SAMPLES_PER_CELL: f64 = 64.0;
+/// World units per terrain cell. NOT the placement cell size (250, `--cell-size`). Fitted against the model
+/// positions of world 0x8a: 100 with no flip or offset; 250 leaves models off the ground.
+pub const TERRAIN_CELL_SIZE: f64 = 100.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Vertex {
@@ -214,7 +217,8 @@ pub fn parse_bytes(b: &[u8]) -> Result<LodFile, String> {
 /// Grid triangles go in `g terrain`, skirt triangles in `g skirt` (or are left out with `skirts == false`).
 pub fn write_obj(sec: &Section, cell_x: u32, cell_z: u32, cell_size: f64, skirts: bool, out: &Path) -> io::Result<()> {
     use std::fmt::Write as _;
-    let unit = if cell_size > 0.0 { cell_size / SAMPLES_PER_CELL } else { 1.0 };
+    // cell_size only switches between world placement (> 0) and local sample units (0)
+    let unit = if cell_size > 0.0 { TERRAIN_CELL_SIZE / SAMPLES_PER_CELL } else { 1.0 };
     let (ox, oz) = if cell_size > 0.0 {
         (cell_x as f64 * SAMPLES_PER_CELL, cell_z as f64 * SAMPLES_PER_CELL)
     } else {
@@ -278,4 +282,4 @@ pub fn export_file(bytes: &[u8], label: &str, cell_x: u32, cell_z: u32, cell_siz
         return Err(bad(format!("{}: no usable mesh record", label)));
     }
     Ok(written)
-}
+}

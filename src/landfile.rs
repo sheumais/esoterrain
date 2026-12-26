@@ -4,7 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MAGIC_HEADER: u32 = 0xBEEF000C;
-const UNKNOWN3_SIZE: usize = 20;
+const TEXTURE_SLOTS: usize = 16;
+const UNKNOWN3_SIZE: usize = 4;
 const MAX_KNOWN_CHANNEL: u8 = 8;
 
 #[derive(Debug, Default, Clone)]
@@ -22,6 +23,9 @@ struct Header {
     num_records: u8,
     rec_infos: Vec<RecInfo>,
     unknown2: u16,
+    /// Terrain texture id (table 0x29) per blend-weight slot, 0 = unused. Slots 4n..4n+3 are the bytes of
+    /// channel 2+n. Each land file has its own list.
+    texture_ids: [u32; TEXTURE_SLOTS],
     unknown3: [u32; UNKNOWN3_SIZE],
 }
 
@@ -104,6 +108,9 @@ impl LandFile {
         }
 
         h.unknown2 = reader.read_word_le()?;
+        for i in 0..TEXTURE_SLOTS {
+            h.texture_ids[i] = reader.read_dword_le()?;
+        }
         for i in 0..UNKNOWN3_SIZE {
             h.unknown3[i] = reader.read_dword_le()?;
         }
@@ -209,6 +216,11 @@ impl LandFile {
             .iter()
             .enumerate()
             .find(|(_, r)| r.channel as usize == channel)
+    }
+
+    /// Terrain texture id for each of the 16 blend-weight slots.
+    pub fn texture_ids(&self) -> [u32; 16] {
+        self.header.texture_ids
     }
 
     pub fn available_channels(&self) -> Vec<usize> {
@@ -645,4 +657,4 @@ impl RawBigImage {
             pixels, self.dim_x, self.dim_y,
         )
     }
-}
+}

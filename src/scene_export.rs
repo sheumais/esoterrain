@@ -14,6 +14,10 @@
 //!      * Grid scene (`--scene-grid`, `<name>_grid.py`): every model once in a grid cell, all its versions stacked
 //!        vertically in that cell, for looking at everything at a glance.
 //!
+//! Also writes `<name>_models.csv`: one row per texture slot of every model in the scene (model/mesh names, material,
+//! texture FileIndex / manifest index, the original `I:\dev\...` texture paths and other strings stored in the .gr2).
+//! It is written even when no OBJ could be exported.
+//!
 //! The .mtl files carry `# alpha_mode mask|blend` lines (written by `model_export`); the Blender scripts read them
 //! and set cutout (mask) or blended materials accordingly.
 //!
@@ -24,11 +28,11 @@
 //! follows; the scene stays light because geometry exists only once per model.
 
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::model_export::{self, Options};
+use crate::model_export::{self, ModelDetails, Options};
 use crate::terrain_layers::WaterBody;
 
 #[derive(Debug, Clone)]
@@ -132,6 +136,194 @@ fn plain_abs(p: &Path) -> String {
     s.strip_prefix(r"\\?\").map(|r| r.to_string()).unwrap_or(s)
 }
 
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn csv_line(fields: &[String]) -> String {
+    let mut s = fields.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(",");
+    s.push('\n');
+    s
+}
+
+fn file_name_of(path: &str) -> String {
+    path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+}
+
+/// Which debug collection a model belongs in, judged by its mesh names and texture paths; None = normal scenery.
+///   invisible_walls: a `collision\invisible` path or a `CLN_` volume name (the rule `--invisible-walls` uses)
+///   blockout: art under `\BlockOut\`, or a test mesh such as `GEN_TST_YellowBox001`
+fn debug_group(strings: &[&str]) -> Option<&'static str> {
+    let low: Vec<String> = strings.iter().map(|s| s.to_ascii_lowercase().replace('\\', "/")).collect();
+    let part = |f: fn(&str) -> bool| low.iter().any(|s| s.split('|').any(f));
+    if low.iter().any(|s| s.contains("collision/invisible")) || part(|p| p.starts_with("cln_")) {
+        Some("invisible_walls")
+    } else if low.iter().any(|s| s.contains("/blockout/")) || part(|p| p.starts_with("gen_tst_")) {
+        Some("blockout")
+    } else {
+        None
+    }
+}
+
+const MODELS_CSV_HEADER: &str = "model_id,model_id_hex,status,mnf_index,gr2_file,gr2_bytes,placements,obj_files,\
+gr2_from_file_name,model_names,mesh_names,vertex_count,triangle_count,bbox_min,bbox_max,bone_count,art_tool,exporter,\
+material_index,material_name,material_type,alpha_mode,two_sided,used_by_meshes,\
+map_usage,texture_file_index,texture_mnf_index,texture_file,texture_exported,original_path,original_file_name,\
+texture_from_file_name,material_other_strings,other_paths\n";
+
+/// Writes `<scene>_models.csv`: one row per texture slot of every model the scene references (a model with no
+/// textures gets one row). Model columns repeat on each row of the model, so the file can be filtered and sorted
+/// freely. Everything is read from the model .gr2 files (one streaming pass over the archive).
+/// Returns (models, rows). `debug` receives the models that are editor helpers rather than scenery (see `debug_group`).
+fn write_models_csv(
+    path: &Path,
+    ids: &BTreeSet<u32>,
+    index_of: &HashMap<u32, u32>,
+    placements: &HashMap<u32, usize>,
+    exported: &HashMap<u32, Vec<Version>>,
+    mo: &Options,
+    debug: &mut HashMap<u32, &'static str>,
+) -> Result<(usize, usize), String> {
+    // 1. Read every model file once; keep only the details (not the bytes).
+    let mut mnf: Vec<u32> = index_of.values().copied().collect();
+    mnf.sort_unstable();
+    mnf.dedup();
+    // MNF index -> (file size, details if the file parsed, path-like strings of the raw bytes if it did not)
+    let mut read: HashMap<u32, (usize, Option<ModelDetails>, Vec<String>)> = HashMap::new();
+    mo.archive.read_each(&mnf, |e, data| {
+        if let Ok(blob) = data {
+            let details = model_export::model_details(&blob);
+            let raw = if details.is_none() { model_export::path_like_strings(&blob) } else { Vec::new() };
+            read.insert(e.index, (blob.len(), details, raw));
+        }
+    });
+
+    for (id, mnf_index) in index_of {
+        let Some((_, details, raw)) = read.get(mnf_index) else { continue };
+        let mut strings: Vec<&str> = raw.iter().map(String::as_str).collect();
+        if let Some(d) = details {
+            strings.push(&d.from_file_name);
+            strings.extend(d.models.iter().chain(&d.meshes).chain(&d.other_paths).map(String::as_str));
+            for x in d.materials.iter().flat_map(|m| &m.maps) {
+                strings.push(&x.original_path);
+                strings.push(&x.from_file_name);
+            }
+        }
+        if let Some(group) = debug_group(&strings) {
+            debug.insert(*id, group);
+        }
+    }
+
+    // 2. MNF index of every texture they use (the name of the exported <index>.dds / .png).
+    let tex_ids: HashSet<u32> = read
+        .values()
+        .filter_map(|(_, d, _)| d.as_ref())
+        .flat_map(|d| d.materials.iter().flat_map(|m| m.maps.iter().map(|x| x.file_index)))
+        .filter(|fi| *fi != 0)
+        .collect();
+    let tex_rows = model_export::lookup_file_indexes(mo.manifest, &tex_ids);
+
+    // 3. Rows.
+    let mut out = String::from(MODELS_CSV_HEADER);
+    let mut rows = 0usize;
+    for id in ids {
+        let mut base: Vec<String> = vec![id.to_string(), format!("0x{:08X}", id)];
+        let mnf_index = index_of.get(id).copied();
+        let entry = mnf_index.and_then(|i| read.get(&i));
+        let status = match (mnf_index, entry) {
+            (None, _) => "not_in_manifest",
+            (Some(_), None) => "unreadable",
+            (Some(_), Some((_, None, _))) => "unparsed",
+            _ => "ok",
+        };
+        let obj_files = exported.get(id).map(|v| v.iter().map(|(_, f)| f.as_str()).collect::<Vec<_>>().join(";")).unwrap_or_default();
+        base.push(status.to_string());
+        base.push(mnf_index.map(|i| i.to_string()).unwrap_or_default());
+        base.push(mnf_index.map(|i| format!("{}.gr2", i)).unwrap_or_default());
+        base.push(entry.map(|e| e.0.to_string()).unwrap_or_default());
+        base.push(placements.get(id).copied().unwrap_or(0).to_string());
+        base.push(obj_files);
+
+        let details = entry.and_then(|e| e.1.as_ref());
+        let v3 = |v: [f32; 3]| format!("{:.3} {:.3} {:.3}", v[0], v[1], v[2]);
+        match details {
+            Some(d) => {
+                base.push(d.from_file_name.clone());
+                base.push(d.models.join(";"));
+                base.push(d.meshes.join(";"));
+                base.push(d.vertices.to_string());
+                base.push(d.triangles.to_string());
+                base.push(d.bbox.map(|b| v3(b.0)).unwrap_or_default());
+                base.push(d.bbox.map(|b| v3(b.1)).unwrap_or_default());
+                base.push(d.bones.to_string());
+                base.push(d.art_tool.clone());
+                base.push(d.exporter.clone());
+            }
+            None => base.extend((0..10).map(|_| String::new())),
+        }
+        let other_paths = match (details, entry) {
+            (Some(d), _) => d.other_paths.join(";"),
+            (None, Some(e)) => e.2.join(";"),
+            _ => String::new(),
+        };
+
+        // One row per (material, map); a material without maps and a model without materials still get a row.
+        let mut emit = |mat: Vec<String>, map: Vec<String>, extra: String| {
+            let mut row = base.clone();
+            row.extend(mat);
+            row.extend(map);
+            row.push(extra);
+            row.push(other_paths.clone());
+            out.push_str(&csv_line(&row));
+            rows += 1;
+        };
+        let no_mat = || vec![String::new(); 6];
+        let no_map = || vec![String::new(); 8];
+        match details {
+            Some(d) if !d.materials.is_empty() => {
+                for (mi, m) in d.materials.iter().enumerate() {
+                    let mat = vec![
+                        mi.to_string(),
+                        m.name.clone(),
+                        m.type_name.clone(),
+                        m.alpha.to_string(),
+                        m.two_sided.map(|b| b.to_string()).unwrap_or_default(),
+                        m.meshes.join(";"),
+                    ];
+                    let extra = m.strings.iter().map(|(k, v)| format!("{}={}", k, v)).collect::<Vec<_>>().join(";");
+                    if m.maps.is_empty() {
+                        emit(mat, no_map(), extra);
+                        continue;
+                    }
+                    for x in &m.maps {
+                        let tex_idx = tex_rows.get(&x.file_index).and_then(|r| r.first()).map(|r| r.index);
+                        let exported_png = tex_idx.map_or(false, |i| mo.out_root.join(format!("{}.png", i)).exists());
+                        let original_name = if x.original_path.is_empty() { x.from_file_name.as_str() } else { x.original_path.as_str() };
+                        let map = vec![
+                            x.usage.clone(),
+                            if x.file_index != 0 { x.file_index.to_string() } else { String::new() },
+                            tex_idx.map(|i| i.to_string()).unwrap_or_default(),
+                            tex_idx.map(|i| format!("{}.dds", i)).unwrap_or_default(),
+                            if tex_idx.is_some() { (if exported_png { "yes" } else { "no" }).to_string() } else { String::new() },
+                            x.original_path.clone(),
+                            file_name_of(original_name),
+                            x.from_file_name.clone(),
+                        ];
+                        emit(mat.clone(), map, extra.clone());
+                    }
+                }
+            }
+            _ => emit(no_mat(), no_map(), String::new()),
+        }
+    }
+    fs::write(path, out).map_err(|e| format!("Failed to write '{}': {}", path.display(), e))?;
+    Ok((ids.len(), rows))
+}
+
 pub struct SceneArgs<'a> {
     pub inputs: &'a [String],
     pub cell_size: f64,
@@ -227,6 +419,23 @@ pub fn run(a: &SceneArgs, mo: &Options) -> Result<PathBuf, String> {
             if f.is_empty() { None } else { Some((*id, versions_of(&f))) }
         })
         .collect();
+    // One CSV with the details of every model in the scene: names, texture slots, original file paths, ...
+    // Written before anything can bail out for lack of OBJs, so it exists whenever the models could be read.
+    let mut debug: HashMap<u32, &'static str> = HashMap::new();
+    {
+        let mut placements: HashMap<u32, usize> = HashMap::new();
+        for i in &insts {
+            *placements.entry(i.model).or_default() += 1;
+        }
+        let _ = fs::create_dir_all(a.scenes_dir);
+        let csv_name = a.name.map(|s| s.to_string()).unwrap_or_else(|| default_name(a.inputs));
+        let csv_path = a.scenes_dir.join(format!("{}_models.csv", csv_name));
+        match write_models_csv(&csv_path, &ids, &index_of, &placements, &exported, mo, &mut debug) {
+            Ok((models, rows)) => println!("Model details -> {} ({} model(s), {} row(s))", csv_path.display(), models, rows),
+            Err(e) => eprintln!("Warning: model details csv not written: {}", e),
+        }
+    }
+
     if exported.is_empty() {
         return Err("No model has an exported OBJ; nothing to write.".to_string());
     }
@@ -258,7 +467,7 @@ pub fn run(a: &SceneArgs, mo: &Options) -> Result<PathBuf, String> {
             let show = default_label
                 .and_then(|d| v.iter().position(|(l, _)| l.eq_ignore_ascii_case(d)))
                 .unwrap_or(0);
-            models.insert(id.to_string(), json!({ "show": show, "versions": versions_json(v) }));
+            models.insert(id.to_string(), json!({ "show": show, "versions": versions_json(v), "debug": debug.get(id) }));
         }
         let kept: Vec<&Inst> = insts.iter().filter(|i| exported.contains_key(&i.model)).collect();
         let dropped = insts.len() - kept.len();
@@ -266,6 +475,8 @@ pub fn run(a: &SceneArgs, mo: &Options) -> Result<PathBuf, String> {
         if kept.is_empty() {
             return Err("No instances have an exported OBJ; nothing to write.".to_string());
         }
+        let n_debug = kept.iter().filter(|i| debug.contains_key(&i.model)).count();
+        println!("{} placement(s) are debug entities (invisible walls / blockout); they get their own collections.", n_debug);
         let placements_with_choice = kept.iter().filter(|i| exported.get(&i.model).map_or(false, |v| v.len() > 1)).count();
         if placements_with_choice > 0 {
             println!("{} placement(s) have several versions: only the first is visible, pick the right one in Blender.", placements_with_choice);
@@ -320,6 +531,7 @@ UNIT_SCALE = 1.0         # multiply positions and instance size
 SHOW_WATER = True        # build the flat water/lava planes (only present when exported with --scene-water)
 WATER_Y_OFFSET = 0.0     # raise (+) or lower (-) every water plane, in game units, e.g. to stop it z-fighting with terrain
 WATER_FLIP_Z = False     # mirror the water north-south if it comes out flipped relative to the placed models
+HIDE_DEBUG = True        # start with invisible walls / blockout boxes hidden (viewport and render)
 LIMIT = 0                # >0: only place the first N instances
 LIBRARY_GRID = True      # lay the library models out in a grid so you can inspect them; instances still line up
 GAP = 0.15               # grid: space between neighbouring cells, as a fraction of the largest model
@@ -516,6 +728,19 @@ placed = bpy.data.collections.new('%s_instances' % SCENE_NAME)
 bpy.context.scene.collection.children.link(placed)
 choices = None
 
+# editor helpers get their own collections: <scene>_debug/<group> (instances), <scene>_debug_library (their models)
+debug_of = {fid: info['debug'] for fid, info in data['models'].items() if info.get('debug')}
+debug_cols = {}
+debug_root = debug_lib = None
+if debug_of:
+    debug_root = bpy.data.collections.new('%s_debug' % SCENE_NAME)
+    bpy.context.scene.collection.children.link(debug_root)
+    debug_lib = bpy.data.collections.new('%s_debug_library' % SCENE_NAME)
+    bpy.context.scene.collection.children.link(debug_lib)
+    for group in sorted(set(debug_of.values())):
+        debug_cols[group] = bpy.data.collections.new('%s_%s' % (SCENE_NAME, group))
+        debug_root.children.link(debug_cols[group])
+
 # 1. one library collection per model version
 col_objs = {}   # collection name -> objects imported into it
 lib = {}   # fid -> (index of the version to show, [(label, collection), ...])
@@ -533,7 +758,7 @@ for fid, info in data['models'].items():
             continue
         cname = 'model_%s' % fid if len(versions) == 1 else 'model_%s_%s' % (fid, label)
         col = bpy.data.collections.new(cname)
-        root.children.link(col)
+        (debug_lib if fid in debug_of else root).children.link(col)
         for o in objs:
             for c in list(o.users_collection):
                 c.objects.unlink(o)
@@ -632,18 +857,20 @@ for n, (fid, px, py, pz, rx, ry, rz) in enumerate(insts):
     if entry is None:
         continue
     show, cols = entry
+    group = debug_of.get(str(fid))
+    target = debug_cols[group] if group else placed
     R = C @ Euler((rx, ry, rz), EULER_ORDER).to_matrix() @ C_INV
     p = C @ Vector((px, py, pz))
     m = Matrix.Translation(p * UNIT_SCALE) @ (R * UNIT_SCALE).to_4x4()
     m[3][3] = 1.0
     if len(cols) == 1:
-        make_empty('%s_%d' % (fid, n), cols[0][1], m, placed)
+        make_empty('%s_%d' % (fid, n), cols[0][1], m, target)
     else:
-        if choices is None:
+        if choices is None and not group:
             choices = bpy.data.collections.new('%s_choices' % SCENE_NAME)
             bpy.context.scene.collection.children.link(choices)
         grp = bpy.data.collections.new('%s_%d' % (fid, n))
-        choices.children.link(grp)
+        (target if group else choices).children.link(grp)
         for k, (label, col) in enumerate(cols):
             e = make_empty('%s_%d_%s' % (fid, n, label), col, m, grp)
             if k != show:
@@ -714,6 +941,16 @@ def build_water():
         made += 1
     print('Built %d water/lava plane object(s) in %s_water.' % (made, SCENE_NAME))
 
+
+if debug_root is not None:
+    layers = bpy.context.view_layer.layer_collection.children
+    # excluded library collections can still be instanced
+    layers[debug_lib.name].exclude = True
+    if HIDE_DEBUG:
+        layers[debug_root.name].hide_viewport = True   # the eye icon in the Outliner
+        debug_root.hide_render = True                  # the camera icon
+    for group, col in debug_cols.items():
+        print('Debug collection %s: %d object(s).' % (col.name, len(col.all_objects)))
 
 build_water()
 print('Placed %d instance(s) of %d model(s); %d placement(s) have several versions (one visible, the rest hidden in place).' % (count, len(lib), with_choice))

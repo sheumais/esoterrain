@@ -1,0 +1,876 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>ESO sky viewer</title>
+<meta name="claude:search" content="Loads an exported ESO sky folder and previews its skies in 3D. Set the time of day, sun angle, clouds and moons, then save a panorama for Blender.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@600&display=swap">
+<style>
+/* layout: sky viewport on the left, instrument column on the right; stacks on narrow screens */
+:root{--bg:#eef0f5;--panel:#fff;--fg:#1b2033;--mut:#5d647c;--line:#d5d9e6;--acc:#9a6a12;--ui:Inter,system-ui,sans-serif;--head:"Space Grotesk",Inter,sans-serif}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#10131f;--panel:#181c2c;--fg:#e4e7f2;--mut:#959cb8;--line:#2c3248;--acc:#e2b35a;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#10131f;--panel:#181c2c;--fg:#e4e7f2;--mut:#959cb8;--line:#2c3248;--acc:#e2b35a;color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:13px/1.45 var(--ui);padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:12px}
+h1{font:600 20px var(--head);margin:0}
+h2{font:600 12px var(--head);text-transform:uppercase;letter-spacing:.08em;color:var(--acc);margin:0 0 8px}
+.top{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin-bottom:10px}
+.main{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:12px;align-items:start}
+@media (max-width:760px){.main{grid-template-columns:minmax(0,1fr)}}
+.view{position:sticky;top:env(safe-area-inset-top,0px);min-width:0}
+@media (max-width:760px){.view{position:static}}
+canvas#gl{width:100%;aspect-ratio:16/10;display:block;border-radius:6px;cursor:grab;touch-action:none;background:#000}
+.side{display:flex;flex-direction:column;gap:10px;min-width:0}
+section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px}
+label{display:grid;grid-template-columns:92px minmax(0,1fr) 46px;gap:6px;align-items:center;margin:4px 0}
+label.wide{grid-template-columns:92px minmax(0,1fr)}
+output{font-variant-numeric:tabular-nums;color:var(--mut);text-align:right}
+input[type=range]{width:100%;min-width:0;accent-color:var(--acc)}
+select,input[type=number]{width:100%;min-width:0;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:4px;padding:3px}
+button,.btn{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:4px;padding:5px 10px;font:inherit;cursor:pointer}
+button:hover,.btn:hover{border-color:var(--acc)}
+:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+.btn input{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.mut{color:var(--mut)}
+#status{flex:1 1 240px;min-width:0;overflow-wrap:anywhere}
+.sw{display:flex;gap:2px;flex-wrap:wrap;margin-top:8px}
+.sw i{width:26px;height:18px;border-radius:2px;border:1px solid var(--line)}
+#gallery{display:flex;flex-wrap:wrap;gap:6px;max-height:340px;overflow:auto;margin-top:8px}
+#gallery figure{margin:0;width:110px}
+#gallery canvas{width:110px;height:64px;object-fit:contain;background:repeating-conic-gradient(#777 0 25%,#999 0 50%) 0 0/12px 12px}
+#gallery figcaption{font-size:11px;color:var(--mut);overflow-wrap:anywhere}
+details summary{cursor:pointer}
+pre{white-space:pre-wrap;font-size:11px;background:var(--bg);padding:8px;border-radius:4px;max-height:220px;overflow:auto}
+</style>
+
+<div class="top">
+  <h1>ESO sky viewer</h1>
+  <label class="btn">Open folder<input type="file" id="dir" webkitdirectory multiple></label>
+  <label class="btn">Open files<input type="file" id="files" multiple></label>
+  <span id="status" class="mut">Showing example sky 1202 without textures. Open your <b>export/sky</b> folder, or drop files anywhere.</span>
+</div>
+
+<div class="main">
+  <div class="view">
+    <canvas id="gl"></canvas>
+    <div class="row mut" style="margin-top:6px">Drag to look around, scroll to zoom.
+      <button id="faceSun">Face the sun</button><span id="info"></span></div>
+    <div class="sw" id="swatches"></div>
+  </div>
+
+  <div class="side">
+    <section><h2>Sky</h2>
+      <label class="wide" id="zoneRow" hidden>Zone<select id="zone"></select></label>
+      <label class="wide" id="zoneWxRow" hidden>Zone weather<select id="zoneWx"></select></label>
+      <label class="wide" id="allWxRow">Weather<select id="weather"><option value="">(pick a sky directly)</option></select></label>
+      <label class="wide">Weather slot<select id="slot" disabled></select></label>
+      <label class="wide">Sky<select id="sky"></select></label>
+      <div class="row"><button id="prev">Previous sky</button><button id="next">Next sky</button></div>
+    </section>
+
+    <section><h2>Time and sun</h2>
+      <label>Time<input type="range" id="hour" min="0" max="24" step="0.05" value="12"><output></output></label>
+      <div class="row"><button id="play">Play day</button></div>
+      <label class="wide">Colour set<select id="phase"><option value="auto">Follow sun height</option><option value="0">Day</option><option value="1">Twilight</option><option value="2">Night</option></select></label>
+      <label>Noon height<input type="range" id="maxEl" min="10" max="90" value="60"><output></output></label>
+      <label>Path turn<input type="range" id="turn" min="-180" max="180" value="0"><output></output></label>
+      <label class="wide">Manual sun<span><input type="checkbox" id="manual"></span></label>
+      <label>Azimuth<input type="range" id="az" min="0" max="360" value="135" disabled><output></output></label>
+      <label>Elevation<input type="range" id="el" min="-20" max="90" value="45" disabled><output></output></label>
+    </section>
+
+    <section><h2>Clouds</h2>
+      <div id="layers"></div>
+      <p class="mut" id="meshNote">Using an approximate sky dome. Add the game's mesh (sky_dome.gr2 or 610299.gr2) for the exact layout.</p>
+      <label>Turn layers<input type="range" id="skyTurn" min="-180" max="180" value="0"><output></output></label>
+      <label>Layer 1 shift U<input type="range" id="shU" min="0" max="1" step="0.005" value="0.47"><output></output></label>
+      <label>Layer 1 shift V<input type="range" id="shV" min="0" max="1" step="0.005" value="0.79"><output></output></label>
+      <label>Layer 1 drift<input type="range" id="drift" min="0" max="3" step="0.1" value="0"><output></output></label>
+      <label>Layer 2+3 spin<input type="range" id="spin" min="-3" max="3" step="0.05" value="-0.1"><output></output></label>
+      <p class="mut">Spin is in degrees per second, clockwise as you look up. Negative turns the other way.</p>
+    </section>
+
+    <section><h2>Stars and extra texture</h2>
+      <label class="wide">Texture<select id="starTex"></select></label>
+      <div class="mut" id="starNote"></div>
+      <label class="wide">Drawn on<select id="starPart"><option value="auto">Auto</option><option value="0">Whole sphere</option><option value="2">Low band</option><option value="3">Middle band</option><option value="4">High patches</option></select></label>
+      <label>Strength<input type="range" id="starMix" min="0" max="3" step="0.05" value="1"><output></output></label>
+    </section>
+
+    <section><h2>Background texture</h2>
+      <label class="wide">Texture<select id="bgTex"></select></label>
+      <div class="mut" id="bgNote"></div>
+      <label class="wide">Drawn on<select id="bgPart"><option value="auto">Auto</option><option value="0">Whole sphere</option><option value="2">Low band</option><option value="3">Middle band</option><option value="4">High patches</option></select></label>
+      <label>Strength<input type="range" id="bgMix" min="0" max="3" step="0.05" value="1"><output></output></label>
+      <p class="mut">Only some skies have one. Where the game draws it on the dome is not confirmed.</p>
+    </section>
+
+    <section><h2>Horizon models</h2>
+      <label><input type="checkbox" id="hzOn" checked> Show</label>
+      <div class="mut" id="hzNote"></div>
+      <label>Brightness<input type="range" id="hzMix" min="0" max="3" step="0.05" value="1"><output></output></label>
+      <p class="mut">Load the sky's model (.gr2) and its textures. The game's day, dusk and night tint for these is not applied.</p>
+    </section>
+
+    <section><h2>Moons and backdrop</h2>
+      <div id="moons"></div>
+      <label>Dark side<input type="range" id="earth" min="0" max="0.5" step="0.01" value="0.04"><output></output></label>
+      <p class="mut">The sun's direction sets each moon's lit side. Starting positions are a guess.</p>
+      <label class="wide">Backdrop<select id="neb"></select></label>
+      <label>Backdrop mix<input type="range" id="nebMix" min="0" max="1" step="0.02" value="0"><output></output></label>
+    </section>
+
+    <section><h2>Look</h2>
+      <label>Exposure<input type="range" id="expo" min="-2" max="2" step="0.05" value="0"><output></output></label>
+      <label>Sun power<input type="range" id="sunPow" min="0" max="2" step="0.05" value="1"><output></output></label>
+      <label>Haze<input type="range" id="haze" min="0" max="1" step="0.02" value="0.6"><output></output></label>
+      <label>Haze depth<input type="range" id="hazeScale" min="0.05" max="3" step="0.05" value="1"><output></output></label>
+      <label>View angle<input type="range" id="fov" min="30" max="120" step="1" value="97"><output></output></label>
+      <label class="wide">Test scene<span><input type="checkbox" id="objs"> ground and objects</span></label>
+    </section>
+
+    <section><h2>Send to Blender</h2>
+      <label class="wide">Size<select id="size"><option value="2048">2048 x 1024</option><option value="4096">4096 x 2048</option></select></label>
+      <label class="wide">Sun disc<span><input type="checkbox" id="discOut"> include in panorama</span></label>
+      <div class="row"><button id="save">Save panorama PNG</button><button id="copy">Copy Blender script</button></div>
+      <div id="saveMsg" class="mut" role="status"></div>
+      <pre id="script" hidden></pre>
+    </section>
+
+    <section><details><summary>Loaded textures</summary><div id="gallery"></div></details></section>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const EXAMPLE={"modified":1774274410,"base_colours":[[0.0,0.0,0.093059,0.760784],[0.003347,0.033105,0.097587,0.247059],[0.0,0.0,0.0,1.0]],"day":{"sun_colour":[0.341914,0.40724,0.879622],"sun_strength":0.0,"ambient_sky":[0.376262,0.508881,1.0],"ambient_ground":[0.152926,0.55834,0.982251],"ambient_strength":1.0,"fill_colour":[0.527115,0.679542,0.955974],"fill_strength":6.0,"fog_colour":[0.107023,0.238398,0.412543],"fog_sun_colour":[0.219526,0.423268,0.83077],"fog_start":5.0,"fog_end":150.0,"fog_density":1.2,"fog_height":-0.1,"fog_param":0.03},"twilight":{"sun_colour":[1.0,0.701102,0.341915],"sun_strength":8.0,"ambient_sky":[0.376262,0.508881,1.0],"ambient_ground":[0.693872,0.508881,0.208637],"ambient_strength":1.5,"fill_colour":[1.0,0.904661,0.701102],"fill_strength":4.0,"fog_colour":[0.23074,0.396755,0.715694],"fog_sun_colour":[0.095307,0.064803,0.015996],"fog_start":70.0,"fog_end":500.0,"fog_density":1.5,"fog_height":-0.2,"fog_param":0.75},"night":{"sun_colour":[0.076185,0.171441,0.693872],"sun_strength":0.5,"ambient_sky":[0.119538,0.191202,0.491021],"ambient_ground":[0.304987,0.371238,0.571125],"ambient_strength":0.7,"fill_colour":[0.637597,0.83077,1.0],"fill_strength":4.0,"fog_colour":[0.008023,0.038204,0.132868],"fog_sun_colour":[0.008023,0.038204,0.132868],"fog_start":65.0,"fog_end":500.0,"fog_density":1.0,"fog_height":-0.25,"fog_param":0.75},"cloud_layers":[{"texture_fi":547109,"speed":-1.75,"day":[0.119538,0.135633,0.171441,0.894118],"twilight":[0.135633,0.168269,0.201556,0.545098],"night":[0.038204,0.064803,0.194618,1.0]},{"texture_fi":599629,"speed":-2.0,"day":[0.174647,0.226966,0.313989,0.909804],"twilight":[0.428691,0.491021,0.47932,0.909804],"night":[0.174647,0.097587,0.072272,0.913725]},{"texture_fi":1187841,"speed":2.5,"day":[0.109462,0.122139,0.138432,0.901961],"twilight":[0.491021,0.617207,0.62396,0.741176],"night":[0.061246,0.102242,0.274677,0.717647]}],"other_textures_fi":[611991,125663]};
+const S={skies:new Map([["1202",EXAMPLE]]),weathers:new Map(),files:new Map(),models:new Map(),zones:null,csv:new Map(),tex:new Map(),sky:"1202",yaw:0,pitch:20,fov:97,moons:null,spin:0,t:0};
+let downloads=null;
+if(window.claude&&window.claude.use)window.claude.use("downloads").then(d=>downloads=d).catch(()=>{});
+
+/* ---------- tables ---------- */
+function records(buf){
+  const d=new DataView(buf);
+  if(buf.byteLength<16||d.getUint32(0)!==0xFAFAEBEB)return null;
+  const out=[];let p=16;
+  for(let i=0,n=d.getUint32(8);i<n;i++){
+    if(p+32>buf.byteLength||d.getUint32(p)!==0x23232323)return null;
+    const key=d.getUint32(p+20),len=d.getUint32(p+28);
+    if(p+32+len>buf.byteLength)return null;
+    out.push([String(key),new DataView(buf,p+32,len)]);p+=32+len;
+  }
+  return out;
+}
+const f32=(r,o)=>r.getFloat32(o,true), u32=(r,o)=>r.getUint32(o);
+const vec=(r,o)=>{const n=r.getUint8(o),a=[];for(let i=0;i<n&&n<5;i++)a.push(f32(r,o+1+4*i));return a};
+function parseSky(r){
+  const s={base_colours:[0x1a,0x2b,0x3c].map(o=>vec(r,o)),cloud_layers:[],other_textures_fi:[u32(r,0x2fd),u32(r,0x302)]};
+  ["day","twilight","night"].forEach((t,i)=>{const L=0x225+i*72,F=0x171+i*46;
+    s[t]={sun_colour:vec(r,L),sun_strength:f32(r,L+13),ambient_sky:vec(r,L+17),ambient_ground:vec(r,L+30),ambient_strength:f32(r,L+43),
+      fill_colour:vec(r,L+47),fill_strength:f32(r,L+60),fog_colour:vec(r,F),fog_sun_colour:vec(r,F+13),fog_start:f32(r,F+26),fog_end:f32(r,F+30),fog_density:f32(r,F+34)}});
+  [[0x349,0x34d,0x380],[0x390,0x394,0x3c7],[0x3d7,0x3db,0x40e]].forEach(([tex,c,sp])=>
+    s.cloud_layers.push({texture_fi:u32(r,tex),tiles:f32(r,sp),speed:f32(r,sp+4),day:vec(r,c),twilight:vec(r,c+17),night:vec(r,c+34)}));
+  s.stars={texture_fi:u32(r,0x302),day:vec(r,0x306),twilight:vec(r,0x317),night:vec(r,0x328)};
+  s.background={texture_fi:u32(r,0x41e),day:vec(r,0x422),twilight:vec(r,0x433),night:vec(r,0x444)};
+  /* model list: u8 count at 0x46D, then 15 bytes per entry, starting with a FileIndex */
+  s.models=[];
+  if(r.byteLength>0x46d&&r.byteLength===0x46e+15*r.getUint8(0x46d))for(let i=0;i<r.getUint8(0x46d);i++)s.models.push(u32(r,0x46e+15*i));
+  return s;
+}
+/* GlobalSkyDef: the two moons' colour and normal textures, and the float that looks like their size */
+function parseMoons(r){return[[0x36,0x3a,0x4a],[0x4e,0x52,0x62]].map(([c,n,z])=>({colour:u32(r,c),normal:u32(r,n),size:f32(r,z)}))}
+function parseWeather(r){
+  const a=[];for(let i=0,n=r.getUint8(0x19);i<n;i++){const o=0x1a+16*i;a.push({sky:String(u32(r,o)),weight:f32(r,o+12)})}
+  return a;
+}
+
+/* ---------- files ---------- */
+function csvRows(t){return t.split(/\r?\n/).filter(x=>x.trim()).map(l=>l.split(",").map(c=>c.trim()))}
+const base=n=>n.split(/[\\/]/).pop();
+async function load(list){
+  if(!list.length)return;
+  $("status").textContent="Reading "+list.length+" files...";
+  const bad=[];let tables=0,mnf=null;
+  for(const f of list){
+    const n=base(f.name).toLowerCase();
+    try{
+      if(n.endsWith(".dds"))S.files.set(base(f.name),{file:f});
+      else if(n==="sky_textures.csv"){for(const r of csvRows(await f.text()).slice(1)){const a=S.csv.get(+r[0])||[];if(!a.includes(r[2]))a.push(r[2]);S.csv.set(+r[0],a)}}
+      else if(n==="eso_mnf.csv")mnf=f;
+      else if(n.endsWith(".gr2")){const m=parseMesh(await f.arrayBuffer());
+        if(m&&m.dome){setDome(m.parts);$("meshNote").textContent="Using the game's sky dome from "+base(f.name)+"."}
+        else if(m&&m.parts.some(p=>p.tex))S.models.set(base(f.name),m);
+        else if(!n.startsWith("model_"))bad.push(base(f.name)+" (not an uncompressed sky mesh)")}
+      else if(n==="zone_weather_lut.csv")S.zones=quotedRows(await f.text());
+      else if(n.endsWith("esofiledata")){
+        const rows=records(await f.arrayBuffer());
+        if(!rows||!rows.length){bad.push(base(f.name));continue}
+        const len=rows[0][1].byteLength;
+        if(len>=1100&&len<1300){if(!tables||S.skies.size===1&&S.skies.get("1202")===EXAMPLE)S.skies=new Map();for(const[k,r]of rows)S.skies.set(k,parseSky(r));tables++}
+        else if(len===450){S.moons=parseMoons(rows[0][1]);tables++}
+        else if(len===98){for(const[k,r]of rows)S.weathers.set(k,parseWeather(r));tables++}
+      }
+    }catch(e){bad.push(base(f.name)+" ("+e.message+")")}
+  }
+  await Promise.all([...S.files].filter(([,v])=>!v.kind).map(([,v])=>classify(v)));
+  if(mnf){
+    const want=new Set();for(const s of S.skies.values())for(const l of s.cloud_layers)want.add(l.texture_fi);
+    for(const m of S.models.values())for(const p of m.parts)want.add(p.tex);
+    for(const r of csvRows(await mnf.text())){const fi=Number(r[2]),name=r[0]+".dds";
+      if(want.has(fi)&&S.files.has(name)){const a=S.csv.get(fi)||[];if(!a.includes(name))a.push(name);S.csv.set(fi,a)}}
+  }
+  if(!S.skies.has(S.sky))S.sky=S.skies.keys().next().value;
+  if(S.zones)fillZones(S.zones);
+  fillLists();gallery();selectSky(S.sky);
+  const missing=[];
+  if(S.skies.size<2)missing.push("sky_def table");
+  if(!S.weathers.size)missing.push("weather_def table");
+  if(!S.zones)missing.push("zone_weather_lut.csv (to pick weather by zone)");
+  if(!S.files.size)missing.push(".dds textures");
+  else if(!S.csv.size)missing.push("sky_textures.csv or eso_mnf.csv (pick textures by hand until then)");
+  $("status").textContent=S.skies.size+" skies, "+S.weathers.size+" weathers, "+S.files.size+" textures loaded."+
+    (missing.length?" Still needed: "+missing.join(", ")+".":"")+(bad.length?" Could not read: "+bad.slice(0,5).join(", "):"");
+}
+for(const id of["dir","files"])$(id).addEventListener("change",e=>{load([...e.target.files]);e.target.value=""});
+addEventListener("dragover",e=>e.preventDefault());
+addEventListener("drop",async e=>{
+  e.preventDefault();
+  const out=[];
+  async function walk(en){
+    if(en.isFile)out.push(await new Promise((a,b)=>en.file(a,b)));
+    else{const rd=en.createReader();let part;do{part=await new Promise((a,b)=>rd.readEntries(a,b));for(const c of part)await walk(c)}while(part.length)}
+  }
+  const entries=[...e.dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
+  if(entries.length)for(const en of entries)await walk(en);else out.push(...e.dataTransfer.files);
+  load(out);
+});
+
+/* ---------- DDS ---------- */
+async function classify(v){
+  const d=new DataView(await v.file.slice(0,148).arrayBuffer());
+  if(d.byteLength<128||d.getUint32(0,true)!==0x20534444){v.kind="bad";return}
+  v.h=d.getUint32(12,true);v.w=d.getUint32(16,true);
+  v.cube=(d.getUint32(112,true)&0x200)!==0;
+  v.kind=v.cube?"cube":v.w>=v.h*2?"strip":"flat";
+}
+function half(h){const e=(h>>10)&31,m=h&1023,s=h&32768?-1:1;return e===0?s*m*2**-24:e===31?(m?0:s*65504):s*(1+m/1024)*2**(e-15)}
+const toSrgb=x=>x<=.0031308?x*12.92:1.055*x**(1/2.4)-.055;
+function decode(buf){
+  const d=new DataView(buf),u=new Uint8Array(buf);
+  const h=d.getUint32(12,true),w=d.getUint32(16,true),pf=d.getUint32(80,true),bits=d.getUint32(88,true);
+  let cc=String.fromCharCode(u[84],u[85],u[86],u[87]),off=128,dx=0;
+  if(cc==="DX10"){dx=d.getUint32(128,true);off=148;cc={71:"DXT1",72:"DXT1",74:"DXT3",75:"DXT3",77:"DXT5",78:"DXT5",83:"ATI2",10:"HALF"}[dx]||""}
+  if(!(pf&4)&&!dx)cc="RAW";
+  if(d.getUint32(84,true)===113)cc="HALF";
+  const out=new Uint8ClampedArray(w*h*4);
+  const put=(x,y,r,g,b,a)=>{if(x<w&&y<h){const i=(y*w+x)*4;out[i]=r;out[i+1]=g;out[i+2]=b;out[i+3]=a}};
+  if(cc==="HALF"){
+    for(let i=0;i<w*h*4;i++){const v=half(d.getUint16(off+i*2,true));out[i]=255*((i&3)===3?v:toSrgb(Math.max(0,Math.min(1,v))))}
+  }else if(cc==="RAW"||dx===28||dx===29||dx===87||dx===91){
+    const by=dx?4:bits>>3;
+    const masks=dx?(dx<80?[255,65280,16711680,4278190080]:[16711680,65280,255,4278190080]):[92,96,100,104].map(o=>d.getUint32(o,true));
+    const ch=(p,m,def)=>{if(!m)return def;const sh=31-Math.clz32(m&-m);return((p&m)>>>sh)*255/(m>>>sh)};
+    for(let y=0;y<h;y++)for(let x=0;x<w;x++){let p=0;const o=off+(y*w+x)*by;for(let k=0;k<by;k++)p+=u[o+k]*2**(8*k);
+      const r=ch(p,masks[0],0);put(x,y,r,ch(p,masks[1],r),ch(p,masks[2],r),ch(p,masks[3],255))}
+  }else if(["DXT1","DXT3","DXT5","ATI2","BC5U"].includes(cc)){
+    const c=[0,1,2,3].map(()=>[0,0,0,255]),al=new Uint8Array(16),al2=new Uint8Array(16);
+    const alpha=(o,dst)=>{const a0=u[o],a1=u[o+1],t=[a0,a1];
+      for(let i=1;i<7;i++)t.push(a0>a1?((7-i)*a0+i*a1)/7:i<5?((5-i)*a0+i*a1)/5:i===5?0:255);
+      let lo=u[o+2]|u[o+3]<<8|u[o+4]<<16,hi=u[o+5]|u[o+6]<<8|u[o+7]<<16;
+      for(let i=0;i<16;i++)dst[i]=t[((i<8?lo:hi)>>(3*(i&7)))&7]};
+    let o=off;
+    for(let by=0;by<h;by+=4)for(let bx=0;bx<w;bx+=4){
+      if(cc==="ATI2"||cc==="BC5U"){alpha(o,al);alpha(o+8,al2);o+=16;for(let i=0;i<16;i++)put(bx+(i&3),by+(i>>2),al[i],al2[i],255,255);continue}
+      if(cc==="DXT5"){alpha(o,al);o+=8}
+      else if(cc==="DXT3"){for(let i=0;i<16;i++)al[i]=((u[o+(i>>1)]>>((i&1)*4))&15)*17;o+=8}
+      const a=u[o]|u[o+1]<<8,b=u[o+2]|u[o+3]<<8;
+      [a,b].forEach((v,i)=>{c[i][0]=(v>>11)*255/31;c[i][1]=((v>>5)&63)*255/63;c[i][2]=(v&31)*255/31;c[i][3]=255});
+      const four=cc!=="DXT1"||a>b;
+      for(let k=0;k<3;k++){c[2][k]=four?(2*c[0][k]+c[1][k])/3:(c[0][k]+c[1][k])/2;c[3][k]=four?(c[0][k]+2*c[1][k])/3:0}
+      c[3][3]=four?255:0;
+      const bitsv=d.getUint32(o+4,true);o+=8;
+      for(let i=0;i<16;i++){const q=c[(bitsv>>>(2*i))&3];put(bx+(i&3),by+(i>>2),q[0],q[1],q[2],cc==="DXT1"?q[3]:al[i])}
+    }
+  }else throw new Error("unsupported DDS format "+(dx||cc));
+  return new ImageData(out,w,h);
+}
+
+/* ---------- WebGL ---------- */
+const canvas=$("gl"),gl=canvas.getContext("webgl2",{preserveDrawingBuffer:true,antialias:false});
+const VS=`#version 300 es
+void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}`;
+const FS=`#version 300 es
+precision highp float;precision highp sampler2D;
+out vec4 O;
+uniform vec2 res;uniform int pano,disc,objs;
+uniform float yaw,pitch,fov,expo,haze,hazeScale,fogStart,fogEnd,fogDen,nebMix;
+uniform sampler2D over;uniform samplerCube overCube;
+uniform vec3 zenith,fog,fogSun,sunDir,sunCol,ambS,ambG,lightDir,lightCol;
+uniform float ambStr,lightStr;
+uniform sampler2D m0,m1,n0,n1,neb;uniform float mNrm[2],earth;
+uniform vec3 mDir[2];uniform float mSize[2],mOn[2];
+uniform float hasNeb,night;
+const float PI=3.14159265;
+/* a disc facing the viewer, lit from the sun's direction; its light adds to the sky in front of it */
+vec3 moon(vec3 col,sampler2D s,sampler2D nm,int i,vec3 d){
+  if(mOn[i]<.5||d.z<0.)return col;
+  vec3 f=mDir[i],r=normalize(cross(f,abs(f.z)>.99?vec3(0,1,0):vec3(0,0,1))),u=cross(r,f);
+  if(dot(d,f)<=0.)return col;
+  vec2 q=vec2(dot(d,r),dot(d,u))/mSize[i];
+  if(max(abs(q.x),abs(q.y))>1.)return col;
+  vec2 uv=vec2(q.x,-q.y)*.5+.5;
+  vec4 t=textureLod(s,uv,0.);
+  vec3 n;
+  if(mNrm[i]>.5){vec3 m=textureLod(nm,uv,0.).rgb*2.-1.;n=normalize(r*m.x-u*m.y-f*m.z);} /* green points down the image */
+  else n=normalize(r*q.x+u*q.y-f*sqrt(max(0.,1.-dot(q,q))));
+  float light=smoothstep(-.05,.1,dot(n,sunDir))*max(dot(n,sunDir),0.);
+  return col+t.rgb*t.a*(light*mix(.8,1.5,night)+earth);
+}
+vec3 sky(vec3 d,bool sunDisc){
+  float z=max(d.z,0.);
+  vec3 col=mix(fog,zenith,pow(z,.45));
+  if(hasNeb>.5&&d.z>0.){vec2 uv=d.xy/(1.+d.z)*.5+.5;col+=textureLod(neb,uv,0.).rgb*nebMix*smoothstep(0.,.25,d.z);}
+  float s=max(dot(d,sunDir),0.);
+  col=mix(col,fogSun,pow(s,8.)*(1.-z));
+  if(sunDisc&&d.z>0.)col+=sunCol*(smoothstep(.99985,.99993,s)*6.+pow(s,600.)*.6);
+  col=moon(col,m0,n0,0,d);col=moon(col,m1,n1,1,d);
+  /* star and cloud layers, drawn beforehand on the sky dome mesh (premultiplied) */
+  vec4 o=pano==1?textureLod(overCube,d,0.):textureLod(over,gl_FragCoord.xy/res,0.);
+  col=col*(1.-o.a)+o.rgb;
+  return mix(col,fog,smoothstep(0.,.12,-d.z));
+}
+float sphere(vec3 o,vec3 d,vec3 c,float r){vec3 q=o-c;float b=dot(q,d),h=b*b-dot(q,q)+r*r;return h<0.?-1.:-b-sqrt(h);}
+float box(vec3 o,vec3 d,vec3 c,vec3 h,out vec3 n){
+  vec3 m=1./d,k=abs(m)*h,q=m*(o-c),a=-q-k,b=-q+k;
+  float t0=max(max(a.x,a.y),a.z),t1=min(min(b.x,b.y),b.z);
+  if(t0>t1||t1<0.)return -1.;
+  n=-sign(d)*step(a.yzx,a.xyz)*step(a.zxy,a.xyz);return t0;
+}
+float hit(vec3 o,vec3 d,out vec3 n,out vec3 alb){
+  float t=1e9;
+  if(objs==1&&d.z<-1e-4){t=-o.z/d.z;n=vec3(0,0,1);alb=vec3(.16,.15,.13);}
+  if(objs==1){
+    for(int i=0;i<6;i++){
+      float a=float(i)*1.0472+.5,rad=i%2==0?9.:16.;
+      vec3 c=vec3(sin(a)*rad,cos(a)*rad,0),bn;
+      if(i<3){vec3 sc=c+vec3(0,0,1.2);float s=sphere(o,d,sc,1.2);if(s>0.&&s<t){t=s;n=normalize(o+d*s-sc);alb=vec3(.6);}}
+      else{float hh=float(i)-1.;float s=box(o,d,c+vec3(0,0,hh),vec3(.9,.9,hh),bn);if(s>0.&&s<t){t=s;n=bn;alb=vec3(.45,.38,.3);}}
+    }
+  }
+  return t<1e9?t:-1.;
+}
+void main(){
+  vec3 col;
+  if(pano==1){
+    vec2 uv=gl_FragCoord.xy/res;
+    float phi=(.5-uv.x)*2.*PI,lat=(uv.y-.5)*PI;
+    col=sky(vec3(cos(lat)*cos(phi),cos(lat)*sin(phi),sin(lat)),disc==1);
+  }else{
+    vec2 p=(gl_FragCoord.xy*2.-res)/res.x*tan(fov*.5);
+    vec3 f=vec3(sin(yaw)*cos(pitch),cos(yaw)*cos(pitch),sin(pitch));
+    vec3 r=vec3(cos(yaw),-sin(yaw),0),u=cross(r,f);
+    vec3 d=normalize(f+r*p.x+u*p.y),o=vec3(0,0,1.7),n,alb;
+    float t=hit(o,d,n,alb);
+    if(t<0.)col=sky(d,true);
+    else{
+      vec3 q=o+d*t+n*.002,n2,a2;
+      float nl=max(dot(n,lightDir),0.),sh=1.;
+      if(nl>0.&&hit(q,lightDir,n2,a2)>0.&&dot(lightDir,n)>0.)sh=0.;
+      float hemi=n.z*.5+.5;
+      vec3 light=lightCol*lightStr*nl*sh*.3+ambStr*(ambS*hemi*.22+ambG*(1.-hemi)*.14);
+      col=alb*light*1.6;
+      float fk=clamp((t-fogStart*hazeScale)/max(1.,(fogEnd-fogStart)*hazeScale),0.,1.)*min(fogDen,1.)*haze;
+      col=mix(col,sky(normalize(vec3(d.xy,max(d.z,.01))),false)*.5+fog*.5,fk);
+    }
+  }
+  col*=exp2(expo);
+  col=mix(col*12.92,1.055*pow(col,vec3(1./2.4))-.055,step(.0031308,col));
+  O=vec4(col,1);
+}`;
+let prog=null;const locs={};
+function init(){
+  if(!gl){$("status").textContent="This browser has no WebGL2, so the preview cannot draw.";return false}
+  const mk=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(o));return o};
+  prog=gl.createProgram();gl.attachShader(prog,mk(gl.VERTEX_SHADER,VS));gl.attachShader(prog,mk(gl.FRAGMENT_SHADER,FS));gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  ["m0","m1","neb","over","overCube","n0","n1"].forEach((n,i)=>gl.uniform1i(L(n),i+1));
+  initMesh();
+  return true;
+}
+const L=n=>n in locs?locs[n]:(locs[n]=gl.getUniformLocation(prog,n));
+const blank=(()=>{if(!gl)return null;const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);return t})();
+function texture(name,wrap){
+  const v=S.files.get(name);if(!v||v.kind==="bad"||v.cube)return null;
+  const key=name+wrap;
+  if(S.tex.has(key))return S.tex.get(key);
+  S.tex.set(key,null);
+  v.file.arrayBuffer().then(b=>{
+    const img=decode(b),t=gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D,t);
+    gl.texImage2D(gl.TEXTURE_2D,0,wrap==="n"?gl.RGBA8:gl.SRGB8_ALPHA8,gl.RGBA,gl.UNSIGNED_BYTE,img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,wrap==="c"||wrap==="n"?gl.CLAMP_TO_EDGE:gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,wrap==="b"?gl.REPEAT:gl.CLAMP_TO_EDGE);
+    S.tex.set(key,t);
+  }).catch(e=>{$("status").textContent=name+": "+e.message});
+  return null;
+}
+
+/* ---------- sky dome mesh ---------- */
+/* Parts of the game's dome: 0 whole sphere, 1 cloud layer 1, 2 layer 2, 3 layer 3, 4 high patches.
+   Each part: vertices [x east, y north, z up, u, v, alpha] and triangle indices, seen from the origin. */
+/* sky dome and sky model meshes. Each part carries the texture FileIndex of its material, when found */
+function parseMesh(buf){
+  try{
+    const d=new DataView(buf),B=32,u=o=>d.getUint32(o,true);
+    if(u(20)!==0)return null;
+    const so=u(B+12),sc=u(B+16),secs=[],ptr=new Map();
+    for(let s=0;s<sc&&s<64;s++){
+      const h=B+so+s*44;if(u(h)!==0&&u(h+8))return null;
+      secs.push(u(h+4));
+      for(let i=0,r=u(h+28),n=u(h+32);i<n;i++,r+=12)ptr.set(s+":"+u(r),[u(r+4),u(r+8)]);
+    }
+    const P=(p,o)=>ptr.get(p[0]+":"+(p[1]+o)),at=(p,o=0)=>secs[p[0]]+p[1]+o,g=(p,o)=>u(at(p,o));
+    const str=p=>{let o=at(p),t="";while(d.getUint8(o))t+=String.fromCharCode(d.getUint8(o++));return t};
+    const root=[u(B+28),u(B+32)],mesh=P(P(root,88),0);
+    const isDome=/SKY.*Dome/i.test(str(P(mesh,0)));
+    const vd=P(mesh,8),n=g(vd,8),type=P(vd,0),vp=at(P(vd,12));
+    let stride=0,pos=-1,col=-1,tc=-1;
+    for(let k=0;k<32;k++){
+      const o=44*k,ty=g(type,o);if(!ty)break;
+      const name=str(P(type,o+4)),width=Math.max(1,g(type,o+20));
+      if(name==="Position")pos=stride;if(name==="DiffuseColor0")col=stride;if(/^TextureCoord(inates)?0$/.test(name))tc=stride;
+      stride+=(ty===10||ty===19||ty===20?4:ty>=11&&ty<=14?1:2)*width;
+    }
+    if(pos<0||col<0||tc<0)return null;
+    const v=new Float32Array(n*6);
+    for(let i=0;i<n;i++){
+      const o=vp+i*stride,x=d.getFloat32(o+pos,true),y=d.getFloat32(o+pos+4,true),z=d.getFloat32(o+pos+8,true),r=Math.hypot(x,y,z)||1;
+      v.set([x/r,z/r,y/r,d.getInt16(o+tc,true)/1024,d.getInt16(o+tc+2,true)/1024,d.getUint8(o+col+3)/255],i*6);
+    }
+    const topo=P(mesh,28),n32=g(topo,12),ni=n32||g(topo,24),ip=at(P(topo,n32?16:28));
+    const idx=new Uint32Array(ni);for(let i=0;i<ni;i++)idx[i]=n32?u(ip+4*i):d.getUint16(ip+2*i,true);
+    const parts=[],groups=P(topo,4),binds=P(mesh,40);
+    for(let j=0;j<g(topo,0);j++){
+      const first=g(groups,12*j+4),count=g(groups,12*j+8);let tex=0;
+      try{const m=P(binds,8*g(groups,12*j)),map=P(P(m,12),8),t=P(map,20);tex=g(t,0x5c)}catch(e){}
+      parts.push({v,i:idx.slice(first*3,(first+count)*3),tex});
+    }
+    /* the model's own FileIndex appears as text just before the key "FileIndex" */
+    const own=/(\d+)\0+FileIndex\0/.exec(new TextDecoder("latin1").decode(buf));
+    return{parts,fi:own?+own[1]:0,dome:isDome&&parts.length>=4};
+  }catch(e){return null}
+}
+/* stand-in with the measured shape of the game's dome, for when the mesh has not been loaded */
+function approxDome(){
+  const grid=(rows,uvAt)=>{
+    const N=96,v=[],ix=[];
+    rows.forEach(([key,el,a])=>{for(let k=0;k<=N;k++){const az=k/N*360;v.push(...dirOf(az,el),...uvAt(az,key),a)}});
+    for(let j=0;j<rows.length-1;j++)for(let k=0;k<N;k++){const p=j*(N+1)+k,q=p+N+1;ix.push(p,q,p+1,p+1,q,q+1)}
+    return{v:new Float32Array(v),i:new Uint32Array(ix)};
+  };
+  const radial=(c,rows)=>grid(rows.map(([el,rho,a])=>[rho,el,a]),(az,rho)=>[c[0]+rho*Math.sin(rad(az)),c[1]+rho*Math.cos(rad(az))]);
+  const band=(reps,rows)=>grid(rows.map(([v,el,a])=>[v,el,a]),(az,v)=>[reps*az/360,v]);
+  return[
+    radial([.5,.5],[[90,0,1],[75,.19,1],[61,.36,1],[47,.5,1],[34,.64,1],[20,.83,1],[5,1.03,1],[0,1.16,1],[-11,1.49,1]]),
+    radial([2,-1],[[90,0,1],[75,.16,1],[60,.32,1],[38,.63,1],[20,.88,1],[10,1.12,1],[2,1.33,1],[-5,1.47,0]]),
+    band(2,[[0,27,0],[.17,20,1],[.35,13.4,1],[.5,9.3,1],[.73,3.2,1],[.87,-.6,1],[.95,-3.5,1],[1,-4.8,0]]),
+    band(-3,[[0,48,0],[.14,40.2,1],[.27,34.3,1],[.43,26.6,1],[.66,18.1,1],[.86,11.6,1],[.98,8.1,1],[1,5.8,0]])
+  ];
+}
+const VS2=`#version 300 es
+layout(location=0) in vec3 p;layout(location=1) in vec3 q;
+uniform vec3 R,U,F;uniform vec2 scale;uniform float turn;out vec2 uv;out float va;
+void main(){
+  vec3 w=vec3(p.x*cos(turn)+p.y*sin(turn),p.y*cos(turn)-p.x*sin(turn),p.z);
+  uv=q.xy;va=q.z;gl_Position=vec4(dot(w,R)*scale.x,dot(w,U)*scale.y,0,dot(w,F));
+}`;
+const FS2=`#version 300 es
+precision highp float;precision highp sampler2D;
+in vec2 uv;in float va;out vec4 O;
+uniform sampler2D s;uniform vec4 tint;uniform vec2 off;uniform int add;
+void main(){
+  vec4 t=texture(s,uv+off);
+  float a=clamp(t.a*va*tint.a,0.,1.);
+  O=vec4(t.rgb*tint.rgb*a,add==1?0.:a);
+}`;
+let prog2=null,dome=null,overFmt=null,over=null,overW=0,overH=0,cube=null,fbo=null;const locs2={};
+const L2=n=>n in locs2?locs2[n]:(locs2[n]=gl.getUniformLocation(prog2,n));
+function initMesh(){
+  const mk=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(o));return o};
+  prog2=gl.createProgram();gl.attachShader(prog2,mk(gl.VERTEX_SHADER,VS2));gl.attachShader(prog2,mk(gl.FRAGMENT_SHADER,FS2));gl.linkProgram(prog2);
+  if(!gl.getProgramParameter(prog2,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(prog2));
+  overFmt=gl.getExtension("EXT_color_buffer_float")?[gl.RGBA16F,gl.HALF_FLOAT]:[gl.SRGB8_ALPHA8,gl.UNSIGNED_BYTE];
+  fbo=gl.createFramebuffer();
+  const params=t=>{for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(t,k,v)};
+  over=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,over);params(gl.TEXTURE_2D);
+  cube=gl.createTexture();gl.bindTexture(gl.TEXTURE_CUBE_MAP,cube);
+  for(let i=0;i<6;i++)gl.texImage2D(gl.TEXTURE_CUBE_MAP_POSITIVE_X+i,0,overFmt[0],1024,1024,0,gl.RGBA,overFmt[1],null);
+  params(gl.TEXTURE_CUBE_MAP);
+  setDome(approxDome());
+}
+function setDome(parts){
+  if(!gl)return;
+  dome=parts.map(upload);
+}
+function upload(p){
+    const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,p.v,gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,24,0);
+    gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,24,12);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,p.i,gl.STATIC_DRAW);
+    gl.bindVertexArray(null);return{vao,n:p.i.length};
+}
+/* the layers to draw, back to front */
+function layerDraws(v){
+  const draws=[];
+  const add=(part,name,wrap,tint,off,additive,spins)=>{const t=name&&texture(name,wrap);if(t&&dome[part])draws.push({part,t,tint,off,additive,spins})};
+  const mixed=(l,k)=>l?[0,1,2,3].map(c=>v.w[0]*l.day[c]+v.w[1]*l.twilight[c]+v.w[2]*l.night[c]).map((x,c)=>c<3?x*k:x):[k,k,k,1];
+  /* back to front: layer 1 covers the whole dome, so the other textures go on top of it */
+  const extras=()=>{
+  /* the two textures outside the three cloud layers: wide strips go on a band, square ones on the sphere */
+  for(const[rec,id,note,glow]of[[v.s.stars,"star","starNote",1],[v.s.background,"bg","bgNote",0]]){
+    const sel=$(id+"Tex").value,has=rec&&rec.texture_fi,n=sel==="auto"?has?autoName(rec.texture_fi,"strip"):null:sel||null;
+    const meta=n&&S.files.get(n),p=$(id+"Part").value,part=p!=="auto"?+p:meta&&meta.kind==="strip"?2:0;
+    /* a square star map adds light; a wide strip is painted over what is behind it */
+    const additive=glow&&!(meta&&meta.kind==="strip")?1:0,k=num(id+"Mix"),tint=mixed(has?rec:null,k);
+    if(!additive&&!has)tint.splice(0,4,k,k,k,1);
+    if(additive)tint[3]=1;
+    add(part,n,part===2||part===3?"r":"b",tint,[0,0],additive,false);
+    $(note).textContent=has?"FileIndex "+rec.texture_fi+(n?" → "+n:S.files.size?" (no matching file)":""):"This sky has none.";
+  }
+  };
+  for(let i=0;i<3;i++){
+    const n=layerName(i),fi=v.s.cloud_layers[i].texture_fi;
+    if(i===1)extras();
+    add(i+1,n,i?"r":"b",v.clouds[i],i?[0,0]:[(num("shU")+S.t*num("drift")*.004)%1,num("shV")],0,i>0);
+    $("note"+i).textContent="FileIndex "+fi+(n?" → "+n:S.files.size?" (no matching file)":"");
+  }
+  /* sky models (distant scenery) go in front of every dome layer */
+  const notes=[],k=num("hzMix");
+  for(const fi of v.s.models||[]){
+    const hit=[...S.models].find(([,m])=>m.fi===fi||m.parts.some(p=>p.tex===fi+2));
+    if(!hit){notes.push("FileIndex "+fi+" (model not loaded)");continue}
+    const missing=[];
+    for(const p of hit[1].parts){
+      const n=autoName(p.tex,"strip"),t=n&&texture(n,"c");
+      if(!t){missing.push(p.tex);continue}
+      if($("hzOn").checked)draws.push({mesh:p.gpu||(p.gpu=upload(p)),t,tint:[k,k,k,1],off:[0,0],additive:0,fixed:true});
+    }
+    notes.push("FileIndex "+fi+" → "+hit[0]+(missing.length?" (no texture for "+missing.join(", ")+")":""));
+  }
+  $("hzNote").textContent=notes.join("; ")||"This sky has none.";
+  return draws;
+}
+/* draws the layers for one camera (right, up, forward) into the bound framebuffer */
+function drawLayers(draws,r,u,f,sx,sy){
+  gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(prog2);gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  gl.uniform3fv(L2("R"),r);gl.uniform3fv(L2("U"),u);gl.uniform3fv(L2("F"),f);gl.uniform2f(L2("scale"),sx,sy);
+  gl.uniform1i(L2("s"),0);
+  gl.activeTexture(gl.TEXTURE0);
+  for(const d of draws){
+    gl.bindTexture(gl.TEXTURE_2D,d.t);
+    /* cloud layers 2 and 3 spin; a falling azimuth looks clockwise from underneath */
+    gl.uniform1f(L2("turn"),d.fixed?0:rad(num("skyTurn")-(d.spins?S.spin:0)));
+    gl.uniform4fv(L2("tint"),d.tint);gl.uniform2fv(L2("off"),d.off);gl.uniform1i(L2("add"),d.additive);
+    const geo=d.mesh||dome[d.part];
+    gl.bindVertexArray(geo.vao);gl.drawElements(gl.TRIANGLES,geo.n,gl.UNSIGNED_INT,0);
+  }
+  gl.bindVertexArray(null);gl.disable(gl.BLEND);
+}
+/* cube faces in GL order: right, up, forward */
+const FACES=[[[0,0,-1],[0,-1,0],[1,0,0]],[[0,0,1],[0,-1,0],[-1,0,0]],[[1,0,0],[0,0,1],[0,1,0]],[[1,0,0],[0,0,-1],[0,-1,0]],[[1,0,0],[0,-1,0],[0,0,1]],[[-1,0,0],[0,-1,0],[0,0,-1]]];
+function layerPass(v,w,h,pano){
+  const draws=layerDraws(v);
+  /* neither target may stay bound for sampling while it is drawn into */
+  gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,null);gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_CUBE_MAP,null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+  if(pano){
+    gl.viewport(0,0,1024,1024);
+    FACES.forEach(([r,u,f],i)=>{gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_CUBE_MAP_POSITIVE_X+i,cube,0);drawLayers(draws,r,u,f,1,1)});
+  }else{
+    if(overW!==w||overH!==h){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,over);gl.texImage2D(gl.TEXTURE_2D,0,overFmt[0],w,h,0,gl.RGBA,overFmt[1],null);overW=w;overH=h}
+    const y=rad(S.yaw),p=rad(S.pitch),f=[Math.sin(y)*Math.cos(p),Math.cos(y)*Math.cos(p),Math.sin(p)],r=[Math.cos(y),-Math.sin(y),0];
+    const u=[r[1]*f[2]-r[2]*f[1],r[2]*f[0]-r[0]*f[2],r[0]*f[1]-r[1]*f[0]],t=Math.tan(rad(S.fov)*.5);
+    gl.viewport(0,0,w,h);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,over,0);
+    drawLayers(draws,r,u,f,1/t,w/h/t);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,over);gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_CUBE_MAP,cube);
+  gl.useProgram(prog);
+}
+
+/* ---------- state ---------- */
+const num=id=>+$(id).value;
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const rad=x=>x*Math.PI/180;
+const dirOf=(az,el)=>[Math.sin(rad(az))*Math.cos(rad(el)),Math.cos(rad(az))*Math.cos(rad(el)),Math.sin(rad(el))];
+const mixv=(a,b,t)=>a.map((x,i)=>x*(1-t)+b[i]*t);
+function sunAngles(){
+  if($("manual").checked)return[num("az"),num("el")];
+  const h=num("hour"),el=num("maxEl")*Math.sin((h-6)/24*2*Math.PI);
+  return[((90+(h-6)*15+num("turn"))%360+360)%360,el];
+}
+/* weights of day / twilight / night */
+function weights(el){
+  const p=$("phase").value;
+  if(p!=="auto")return[0,1,2].map(i=>+(i==p));
+  if(el>=0){const d=clamp((el-4)/16,0,1);return[d,1-d,0]}
+  const n=clamp(-el/12,0,1);return[0,1-n,n];
+}
+function current(){
+  const s=S.skies.get(S.sky),[az,el]=sunAngles(),w=weights(el),P=["day","twilight","night"].map(t=>s[t]);
+  const mix3=k=>Array.isArray(P[0][k])?[0,1,2].map(c=>w[0]*P[0][k][c]+w[1]*P[1][k][c]+w[2]*P[2][k][c]):w[0]*P[0][k]+w[1]*P[1][k]+w[2]*P[2][k];
+  const v={s,az,el,w};
+  for(const k of["sun_colour","sun_strength","ambient_sky","ambient_ground","ambient_strength","fog_colour","fog_sun_colour","fog_start","fog_end","fog_density"])v[k]=mix3(k);
+  const zd=s.base_colours[0].slice(0,3),zn=s.base_colours[1].slice(0,3);
+  v.zenith=mixv(zd,zn,clamp(w[1]*.6+w[2],0,1));
+  v.sunDir=dirOf(az,el);
+  v.lightDir=el>-3?dirOf(az,Math.max(el,2)):dirOf(num("maz0"),Math.max(num("mel0"),10));
+  v.clouds=s.cloud_layers.map(l=>[0,1,2,3].map(c=>w[0]*l.day[c]+w[1]*l.twilight[c]+w[2]*l.night[c]));
+  return v;
+}
+
+/* ---------- textures chosen per slot ---------- */
+function options(sel,first,filter){
+  const had=sel.options.length,keep=sel.value;
+  sel.replaceChildren(...first.map(([v,t])=>new Option(t,v)),...[...S.files].filter(([,v])=>filter(v)).map(([n,v])=>new Option(n+"  "+v.w+"x"+v.h,n)));
+  if(had&&[...sel.options].some(o=>o.value===keep))sel.value=keep;
+}
+function autoName(fi,kind){const a=(S.csv.get(fi)||[]).filter(n=>S.files.has(n));return a.find(n=>S.files.get(n).kind===kind)||a.find(n=>!S.files.get(n).cube&&S.files.get(n).kind!=="bad")||null}
+function layerName(i){const v=$("tex"+i).value;return v==="auto"?autoName(S.skies.get(S.sky).cloud_layers[i].texture_fi,i?"strip":"flat"):v||null}
+function buildControls(){
+  for(let i=0;i<3;i++){
+    const l=document.createElement("label");l.className="wide";l.append("Layer "+(i+1));
+    const sel=document.createElement("select");sel.id="tex"+i;l.append(sel);
+    const note=document.createElement("div");note.className="mut";note.id="note"+i;
+    $("layers").append(l,note);
+  }
+  [["Moon 1",135,40,3.5],["Moon 2",125,45,2]].forEach(([name,az,el,sz],i)=>{
+    const l=document.createElement("label");l.className="wide";l.append(name);
+    const sel=document.createElement("select");sel.id="moon"+i;l.append(sel);$("moons").append(l);
+    const nl=document.createElement("label");nl.className="wide";nl.append("Normals "+(i+1));
+    const ns=document.createElement("select");ns.id="mnrm"+i;nl.append(ns);$("moons").append(nl);
+    for(const[id,t,min,max,val]of[["maz","Azimuth",0,360,az],["mel","Elevation",-10,90,el],["msz","Size",0.5,15,sz]]){
+      const r=document.createElement("label");r.append(t);
+      const inp=document.createElement("input");inp.type="range";inp.id=id+i;inp.min=min;inp.max=max;inp.step=0.5;inp.value=val;
+      r.append(inp,document.createElement("output"));$("moons").append(r);
+    }
+  });
+}
+function fillLists(){
+  const ids=[...S.skies.keys()];
+  $("sky").replaceChildren(...ids.map(k=>new Option("Sky "+k,k)));$("sky").value=S.sky;
+  $("weather").replaceChildren(new Option("(pick a sky directly)",""),...[...S.weathers.keys()].map(k=>new Option("Weather "+k,k)));
+  for(let i=0;i<3;i++)options($("tex"+i),[["auto","From the sky record"],["","None"]],v=>v.kind==="strip"||v.kind==="flat");
+  for(let i=0;i<2;i++)for(const id of["moon","mnrm"])options($(id+i),[["auto","From the global sky table"],["","None"]],v=>v.kind==="flat");
+  options($("neb"),[["","None"]],v=>v.kind==="flat");
+  for(const id of["starTex","bgTex"])options($(id),[["auto","From the sky record"],["","None"]],v=>!v.cube&&v.kind!=="bad");
+}
+function quotedRows(t){
+  const rows=[];let row=[],f="",q=false;
+  for(let i=0;i<t.length;i++){
+    const c=t[i];
+    if(q){if(c!=='"')f+=c;else if(t[i+1]==='"'){f+='"';i++}else q=false}
+    else if(c==='"')q=true;
+    else if(c===","){row.push(f);f=""}
+    else if(c==="\n"){row.push(f);rows.push(row);row=[];f=""}
+    else if(c!=="\r")f+=c;
+  }
+  if(f||row.length){row.push(f);rows.push(row)}
+  return rows;
+}
+/* columns: zone_name,world_name,world_id,layer_id,pixels,weather_slot,weather_id,sky_ids */
+let zoneMap=new Map();
+function fillZones(rows){
+  zoneMap=new Map();
+  for(const[zone,world,wid,layer,px,slot,weather,skies]of rows.slice(1)){
+    if(!zoneMap.has(zone))zoneMap.set(zone,[]);
+    zoneMap.get(zone).push({world,wid,layer,px:+px,slot:+slot,weather,skies:(skies||"").split(" ").filter(Boolean)});
+  }
+  $("zone").replaceChildren(new Option("(choose)",""),...[...zoneMap.keys()].sort((a,b)=>a.localeCompare(b)).map(z=>new Option(z,z)));
+  $("zoneRow").hidden=!zoneMap.size;$("zoneWxRow").hidden=true;
+  $("allWxRow").hidden=!!zoneMap.size;
+}
+function pickZone(name){
+  const list=zoneMap.get(name)||[];
+  $("zoneWxRow").hidden=!list.length;
+  const worlds=new Set(list.map(r=>r.wid)),total=new Map(),seen=new Set();
+  for(const r of list)if(!seen.has(r.wid+":"+r.layer)){seen.add(r.wid+":"+r.layer);total.set(r.wid,(total.get(r.wid)||0)+r.px)}
+  const main=document.createElement("optgroup"),other=document.createElement("optgroup");
+  main.label="Main weather of each area";other.label="Other weathers listed for an area";
+  const shown=new Set();
+  for(const r of list)for(const sky of r.skies){
+    /* the other weathers repeat from area to area, so each is listed once */
+    if(r.slot!==1){const k=r.weather+":"+sky;if(shown.has(k))continue;shown.add(k)}
+    const where=r.slot===1?", area "+r.layer+" ("+Math.round(100*r.px/(total.get(r.wid)||1))+"%)"+(worlds.size>1?", "+(r.world||r.wid):""):"";
+    const o=new Option("Sky "+sky+", weather "+r.weather+where,sky);
+    o.dataset.weather=r.weather;(r.slot===1?main:other).append(o);
+  }
+  $("zoneWx").replaceChildren(...[main,other].filter(g=>g.children.length));
+  pickZoneSky();
+}
+function pickZoneSky(){
+  const o=$("zoneWx").selectedOptions[0];if(!o)return;
+  if(S.weathers.has(o.dataset.weather))pickWeather(o.dataset.weather);
+  selectSky(o.value,true);
+  const w=S.weathers.get(o.dataset.weather),i=w?w.findIndex(s=>s.sky===o.value):-1;
+  if(i>=0)$("slot").value=i;
+}
+function pickWeather(id){
+  $("weather").value=id;
+  const w=S.weathers.get(id);
+  $("slot").disabled=!w;
+  $("slot").replaceChildren(...(w||[]).map((s,i)=>new Option("Slot "+(i+1)+": sky "+s.sky+", weight "+(+s.weight.toFixed(2)),i)));
+  if(w&&S.skies.has(w[0].sky))selectSky(w[0].sky,true);
+}
+function selectSky(id,fromWeather){
+  if(!S.skies.has(id))return;
+  S.sky=id;$("sky").value=id;
+  if(!fromWeather){$("weather").value="";$("slot").disabled=true;$("slot").replaceChildren()}
+}
+$("zone").onchange=e=>pickZone(e.target.value);
+$("zoneWx").onchange=pickZoneSky;
+$("weather").onchange=e=>pickWeather(e.target.value);
+$("slot").onchange=e=>{const s=S.weathers.get($("weather").value)[+e.target.value];selectSky(s.sky,true)};
+$("sky").onchange=e=>selectSky(e.target.value);
+const step=d=>{const k=[...S.skies.keys()];selectSky(k[(k.indexOf(S.sky)+d+k.length)%k.length])};
+$("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
+let playing=false;
+$("play").onclick=()=>{playing=!playing;$("play").textContent=playing?"Pause":"Play day"};
+$("manual").onchange=e=>{if(e.target.checked){const h=num("hour"),el=num("maxEl")*Math.sin((h-6)/24*2*Math.PI);$("az").value=((90+(h-6)*15+num("turn"))%360+360)%360;$("el").value=el}$("az").disabled=$("el").disabled=!e.target.checked};
+$("fov").oninput=()=>S.fov=num("fov");
+$("faceSun").onclick=()=>{const[az,el]=sunAngles();S.yaw=az;S.pitch=clamp(el,-5,60)};
+
+/* ---------- camera ---------- */
+let drag=null;
+canvas.onpointerdown=e=>{drag=[e.clientX,e.clientY];canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{if(!drag)return;const k=S.fov/canvas.clientWidth;S.yaw-=(e.clientX-drag[0])*k;S.pitch=clamp(S.pitch+(e.clientY-drag[1])*k,-85,89);drag=[e.clientX,e.clientY]};
+canvas.onpointerup=canvas.onpointercancel=()=>drag=null;
+canvas.addEventListener("wheel",e=>{e.preventDefault();S.fov=clamp(S.fov+Math.sign(e.deltaY)*5,30,120);$("fov").value=S.fov},{passive:false});
+
+/* ---------- draw ---------- */
+function setUniforms(v){
+  const u3=(n,a)=>gl.uniform3f(L(n),a[0],a[1],a[2]),u1=(n,x)=>gl.uniform1f(L(n),x);
+  u3("zenith",v.zenith);u3("fog",v.fog_colour);u3("fogSun",v.fog_sun_colour);u3("sunDir",v.sunDir);
+  u3("sunCol",v.sun_colour);u3("lightCol",v.sun_colour);u3("lightDir",v.lightDir);u3("ambS",v.ambient_sky);u3("ambG",v.ambient_ground);
+  u1("ambStr",v.ambient_strength);u1("lightStr",v.sun_strength*num("sunPow"));u1("expo",num("expo"));
+  u1("haze",num("haze"));u1("hazeScale",num("hazeScale"));u1("fogStart",v.fog_start);u1("fogEnd",v.fog_end);u1("fogDen",v.fog_density);
+  u1("night",v.w[2]);u1("nebMix",num("nebMix"));
+  const bind=(unit,t)=>{gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t||blank);return t?1:0};
+  const md=[],ms=[],mo=[],mn=[];
+  for(let i=0;i<2;i++){
+    const g=S.moons&&S.moons[i],pick=(id,k)=>{const x=$(id+i).value;return x==="auto"?g&&autoName(g[k],"flat"):x||null};
+    const n=pick("moon","colour"),m=pick("mnrm","normal");
+    mo.push(bind(1+i,n&&texture(n,"c")));
+    mn.push(bind(6+i,m&&texture(m,"n")));
+    md.push(...dirOf(num("maz"+i),num("mel"+i)));
+    ms.push(Math.tan(rad(num("msz"+i))));
+  }
+  gl.uniform3fv(L("mDir[0]"),md);gl.uniform1fv(L("mSize[0]"),ms);gl.uniform1fv(L("mOn[0]"),mo);gl.uniform1fv(L("mNrm[0]"),mn);u1("earth",num("earth"));
+  u1("hasNeb",bind(3,$("neb").value&&texture($("neb").value,"c")));
+}
+function render(w,h,pano){
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+  const v=current();
+  layerPass(v,w,h,pano);
+  gl.viewport(0,0,w,h);setUniforms(v);
+  gl.uniform2f(L("res"),w,h);gl.uniform1i(L("pano"),pano?1:0);gl.uniform1i(L("disc"),$("discOut").checked?1:0);
+  gl.uniform1i(L("objs"),$("objs").checked?1:0);
+  gl.uniform1f(L("yaw"),rad(S.yaw));gl.uniform1f(L("pitch"),rad(S.pitch));gl.uniform1f(L("fov"),rad(S.fov));
+  gl.drawArrays(gl.TRIANGLES,0,3);
+  return v;
+}
+const hex=c=>"#"+c.slice(0,3).map(x=>Math.round(255*toSrgb(clamp(x,0,1))).toString(16).padStart(2,"0")).join("");
+let last=0,sw="";
+function frame(now){
+  const dt=Math.min(.1,(now-last)/1000||0);last=now;S.t+=dt;S.spin=(S.spin+dt*num("spin"))%360;
+  if(playing)$("hour").value=(num("hour")+dt*1.5)%24;
+  const dpr=Math.min(devicePixelRatio||1,1.5);
+  const v=render(Math.round(canvas.clientWidth*dpr)||640,Math.round(canvas.clientHeight*dpr)||400,false);
+  for(const i of document.querySelectorAll("input[type=range]")){
+    const o=i.parentElement.querySelector("output");if(!o)continue;
+    const t=i.id==="hour"?String(Math.floor(num("hour"))%24).padStart(2,"0")+":"+String(Math.floor(num("hour")%1*60)).padStart(2,"0"):String(+(+i.value).toFixed(2));
+    if(o.textContent!==t)o.textContent=t;
+  }
+  if(!$("manual").checked){$("az").value=v.az;$("el").value=v.el}
+  $("info").textContent="Sky "+S.sky+", sun "+v.az.toFixed(0)+"° / "+v.el.toFixed(0)+"°";
+  const list=[["Top of sky",v.zenith],["Horizon / haze",v.fog_colour],["Sun-side haze",v.fog_sun_colour],["Sun",v.sun_colour],["Sky ambient",v.ambient_sky],["Ground ambient",v.ambient_ground],...v.clouds.map((c,i)=>["Cloud "+(i+1),c])];
+  const sig=list.map(x=>hex(x[1])).join();
+  if(sig!==sw){sw=sig;$("swatches").replaceChildren(...list.map(([n,c])=>{const i=document.createElement("i");i.style.background=hex(c);i.title=n+" "+hex(c);return i}))}
+  requestAnimationFrame(frame);
+}
+
+/* ---------- gallery ---------- */
+let galleryDone=new Set();
+function gallery(){
+  const use=new Map();for(const[fi,names]of S.csv)for(const n of names)use.set(n,fi);
+  for(const[n,v]of S.files){
+    if(galleryDone.has(n)||v.kind==="bad")continue;galleryDone.add(n);
+    const fig=document.createElement("figure"),c=document.createElement("canvas"),cap=document.createElement("figcaption");
+    c.width=110;c.height=64;cap.textContent=n+" "+v.w+"x"+v.h+(v.cube?" cubemap":"")+(use.has(n)?", FileIndex "+use.get(n):"");
+    fig.append(c,cap);$("gallery").append(fig);
+    const io=new IntersectionObserver(async es=>{
+      if(!es[0].isIntersecting)return;io.disconnect();
+      try{const img=decode(await v.file.arrayBuffer()),t=document.createElement("canvas");t.width=img.width;t.height=img.height;t.getContext("2d").putImageData(img,0,0);
+        const k=Math.min(110/img.width,64/img.height);c.getContext("2d").drawImage(t,(110-img.width*k)/2,(64-img.height*k)/2,img.width*k,img.height*k)}
+      catch(e){cap.textContent=n+": "+e.message}
+    });
+    io.observe(c);
+  }
+}
+
+/* ---------- Blender ---------- */
+function script(v){
+  const f=a=>"("+a.slice(0,3).map(x=>x.toFixed(4)).join(", ")+")";
+  const energy=(v.sun_strength*num("sunPow")*.6).toFixed(3);
+  return `import bpy, math
+from mathutils import Vector
+PANORAMA = r"//eso_sky_${S.sky}.png"   # saved from the viewer
+scene = bpy.context.scene
+world = bpy.data.worlds.new("ESO_sky_${S.sky}"); scene.world = world; world.use_nodes = True
+nt = world.node_tree; nt.nodes.clear()
+env = nt.nodes.new("ShaderNodeTexEnvironment")
+env.image = bpy.data.images.load(bpy.path.abspath(PANORAMA), check_existing=True)
+bg = nt.nodes.new("ShaderNodeBackground"); out = nt.nodes.new("ShaderNodeOutputWorld")
+nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+nt.links.new(bg.outputs[0], out.inputs["Surface"])
+lamp = bpy.data.objects.get("ESO_sun")
+if lamp is None:
+    lamp = bpy.data.objects.new("ESO_sun", bpy.data.lights.new("ESO_sun", "SUN"))
+    scene.collection.objects.link(lamp)
+lamp.data.color = ${f(v.sun_colour)}
+lamp.data.energy = ${energy}
+lamp.data.angle = math.radians(0.5)
+lamp.rotation_euler = Vector(${f(v.lightDir)}).to_track_quat("Z", "Y").to_euler()
+scene.view_settings.view_transform = "Standard"
+`;
+}
+$("copy").onclick=()=>{
+  const t=script(current());$("script").textContent=t;$("script").hidden=false;
+  const sel=()=>{getSelection().selectAllChildren($("script"));$("saveMsg").textContent="Selected below. Copy it with your keyboard."};
+  if(navigator.clipboard)navigator.clipboard.writeText(t).then(()=>$("saveMsg").textContent="Script copied.",sel);else sel();
+};
+$("save").onclick=()=>{
+  const w=Math.min(num("size"),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)),name="eso_sky_"+S.sky+".png";
+  render(w,w/2,true);
+  $("saveMsg").textContent="Preparing "+name+"...";
+  canvas.toBlob(async blob=>{
+    if(!blob){$("saveMsg").textContent="The browser could not make the image. Try the smaller size.";return}
+    if(downloads){
+      try{await downloads.save({filename:name,data:blob});$("saveMsg").textContent="Saved "+name+"."}
+      catch(e){$("saveMsg").textContent="Not saved: "+(e.message||e.code)}
+    }else if(window.claude){$("saveMsg").textContent="Saving files is not available in this view."}
+    else{const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);$("saveMsg").textContent="Saved "+name+"."}
+  },"image/png");
+};
+
+buildControls();fillLists();
+if(init())requestAnimationFrame(frame);
+</script>
+
+</body></html>

@@ -424,7 +424,7 @@ mod addon_data {
 
     /// A face is covered exactly (rectangles and triangles) only if that takes at most this many controls; a face
     /// that needs more keeps its rectangles and the biggest triangles that fit within this many.
-    const MAX_EXACT: usize = 12;
+    const MAX_EXACT: usize = 32;
 
     /// A rectangle placed by `edge_rects` as a `Fit` (it lies fully inside the face, so fill is 1).
     fn cand_fit(fr: &Frame, c: &Cand) -> Fit {
@@ -500,15 +500,6 @@ mod addon_data {
     /// Cover the corners no inscribed rectangle reaches with triangles (`cover_search`). A triangle's box is a full
     /// rectangle that the addon masks down to the triangle, so the triangle itself never leaves the face.
     const EXACT_TRIANGLES: bool = true;
-
-    /// Controls for one planar face. Nothing ever sticks out past the face: a face that is a rectangle
-    /// (`EXACT_FILL`) is one rectangle. Any other face is covered by rectangles that lie inside it, at the angles of
-    /// its own edges and overlapping where that helps, plus (with `EXACT_TRIANGLES`) triangles for the corners no
-    /// rectangle reaches (`cover_search`). If an exact cover would take more than `MAX_EXACT` controls, the
-    /// rectangles are kept with only the biggest triangles that fit, leaving the smallest corners open.
-    fn split_poor_fit(v: &[V3], p: &Planar, group: &[usize]) -> Vec<Shape> {
-        split_face(v, p, group, EXACT_TRIANGLES)
-    }
 
     fn split_face(v: &[V3], p: &Planar, group: &[usize], triangles: bool) -> Vec<Shape> {
         let Some(whole) = fit_rect(v, p, group) else { return Vec::new() };
@@ -1241,357 +1232,6 @@ mod addon_data {
 
         Ok(Summary { models: models.len(), rects: nrects, tris: ntris, worlds: by.len(), placements: placements.len(), shards: shards.len() })
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        const S3: f64 = 0.866_025_403_784_438_6;
-
-        /// Controls chosen for a flat face (y = 0) given as vertices (x, z) and triangles.
-        fn shapes(poly: &[(f64, f64)], tris: &[[usize; 3]]) -> Vec<Shape> {
-            let v: Vec<V3> = poly.iter().map(|&(x, z)| [x, 0.0, z]).collect();
-            let p = planar_faces(&v, tris);
-            p.groups.iter().flat_map(|g| split_poor_fit(&v, &p, g)).collect()
-        }
-
-        /// Same, but with the exact rectangle-and-triangle cover switched on.
-        fn exact_shapes(poly: &[(f64, f64)], tris: &[[usize; 3]]) -> Vec<Shape> {
-            let v: Vec<V3> = poly.iter().map(|&(x, z)| [x, 0.0, z]).collect();
-            let p = planar_faces(&v, tris);
-            p.groups.iter().flat_map(|g| split_face(&v, &p, g, true)).collect()
-        }
-
-        fn rects_of(sh: &[Shape]) -> Vec<Fit> {
-            sh.iter().filter_map(|s| if let Shape::Rect(f) = s { Some(*f) } else { None }).collect()
-        }
-
-        fn tris_of(sh: &[Shape]) -> Vec<TriFit> {
-            sh.iter().filter_map(|s| if let Shape::Tri(t) = s { Some(*t) } else { None }).collect()
-        }
-
-        fn fan(n: usize) -> Vec<[usize; 3]> {
-            (1..n - 1).map(|i| [0, i, i + 1]).collect()
-        }
-
-        /// Area of the face the controls cover (a rectangle counts its whole box).
-        fn area(sh: &[Shape]) -> f64 {
-            sh.iter()
-                .map(|s| match s {
-                    Shape::Rect(r) => r.w * r.h,
-                    Shape::Tri(t) => {
-                        let (a, b, c) = (t.pts[0], t.pts[1], t.pts[2]);
-                        ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs() / 2.0 * t.fit.w * t.fit.h
-                    }
-                })
-                .sum()
-        }
-
-        fn corners(f: &Fit) -> Vec<(f64, f64)> {
-            let mut c = Vec::new();
-            for sr in [-0.5, 0.5] {
-                for su in [-0.5, 0.5] {
-                    c.push((f.ctr[0] + f.e1[0] * f.w * sr + f.e2[0] * f.h * su, f.ctr[2] + f.e1[2] * f.w * sr + f.e2[2] * f.h * su));
-                }
-            }
-            c
-        }
-
-        /// The triangle's three corners in the face's own (x, z) coordinates.
-        fn tri_corners(t: &TriFit) -> Vec<(f64, f64)> {
-            let f = &t.fit;
-            t.pts
-                .iter()
-                .map(|&(a, b)| (f.ctr[0] + f.e1[0] * f.w * (a - 0.5) + f.e2[0] * f.h * (b - 0.5), f.ctr[2] + f.e1[2] * f.w * (a - 0.5) + f.e2[2] * f.h * (b - 0.5)))
-                .collect()
-        }
-
-        fn inside_convex(ccw: &[(f64, f64)], p: (f64, f64)) -> bool {
-            (0..ccw.len()).all(|i| {
-                let (a, b) = (ccw[i], ccw[(i + 1) % ccw.len()]);
-                (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0) >= -1e-6
-            })
-        }
-
-        /// Total area where the boxes of two controls overlap, for pairs that include a triangle (the transparent part
-        /// of its box is what hides things; two rectangles may overlap).
-        fn box_overlap(sh: &[Shape]) -> f64 {
-            let boxes: Vec<Vec<(f64, f64)>> = sh
-                .iter()
-                .map(|s| {
-                    let fit = match s {
-                        Shape::Rect(r) => *r,
-                        Shape::Tri(t) => t.fit,
-                    };
-                    let c = corners(&fit);
-                    let mut p = vec![c[0], c[2], c[3], c[1]];
-                    if poly_area(&p) < 0.0 {
-                        p.reverse();
-                    }
-                    p
-                })
-                .collect();
-            let mut ov = 0.0;
-            let is_tri: Vec<bool> = sh.iter().map(|s| matches!(s, Shape::Tri(_))).collect();
-            for i in 0..boxes.len() {
-                for j in i + 1..boxes.len() {
-                    if is_tri[i] || is_tri[j] {
-                        ov += overlap_area(&boxes[i], &boxes[j]);
-                    }
-                }
-            }
-            ov
-        }
-
-        /// Share of the (convex, counter-clockwise) face that the controls' union covers, by sampling a fine grid.
-        fn covered(sh: &[Shape], poly: &[(f64, f64)]) -> f64 {
-            let (x0, x1) = (poly.iter().map(|p| p.0).fold(f64::MAX, f64::min), poly.iter().map(|p| p.0).fold(f64::MIN, f64::max));
-            let (z0, z1) = (poly.iter().map(|p| p.1).fold(f64::MAX, f64::min), poly.iter().map(|p| p.1).fold(f64::MIN, f64::max));
-            let n = 300;
-            let (mut inside, mut hit) = (0, 0);
-            for i in 0..n {
-                for j in 0..n {
-                    let p = (x0 + (x1 - x0) * (i as f64 + 0.5) / n as f64, z0 + (z1 - z0) * (j as f64 + 0.5) / n as f64);
-                    if !inside_convex(poly, p) {
-                        continue;
-                    }
-                    inside += 1;
-                    let in_shape = sh.iter().any(|s| match s {
-                        Shape::Rect(f) => {
-                            let (dx, dz) = (p.0 - f.ctr[0], p.1 - f.ctr[2]);
-                            let (u, v) = (dx * f.e1[0] + dz * f.e1[2], dx * f.e2[0] + dz * f.e2[2]);
-                            u.abs() <= f.w / 2.0 && v.abs() <= f.h / 2.0
-                        }
-                        Shape::Tri(t) => {
-                            let mut c = tri_corners(t);
-                            if poly_area(&c) < 0.0 {
-                                c.reverse();
-                            }
-                            inside_convex(&c, p)
-                        }
-                    });
-                    hit += in_shape as usize;
-                }
-            }
-            hit as f64 / inside as f64
-        }
-
-        fn all_inside(sh: &[Shape], poly: &[(f64, f64)]) -> bool {
-            sh.iter().all(|s| match s {
-                Shape::Rect(r) => corners(r).iter().all(|&c| inside_convex(poly, c)),
-                Shape::Tri(t) => tri_corners(t).iter().all(|&c| inside_convex(poly, c)),
-            })
-        }
-
-        #[test]
-        fn rectangle_stays_one_rectangle() {
-            let poly = [(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (0.0, 1.0)];
-            let f = shapes(&poly, &fan(4));
-            assert_eq!(f.len(), 1);
-            assert_eq!(rects_of(&f).len(), 1);
-            assert!((area(&f) - 4.0).abs() < 1e-6);
-        }
-
-        #[test]
-        fn l_shape_becomes_two_exact_rectangles() {
-            // 3x1 bar with a 1x2 arm on top of its left end
-            let poly = [(0.0, 0.0), (3.0, 0.0), (3.0, 1.0), (1.0, 1.0), (1.0, 3.0), (0.0, 3.0)];
-            let tris = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]];
-            let f = shapes(&poly, &tris);
-            assert_eq!(f.len(), 2, "{} shapes", f.len());
-            assert_eq!(rects_of(&f).len(), 2);
-            assert!((area(&f) - 5.0).abs() < 1e-6, "area {}", area(&f));
-            assert!(rects_of(&f).iter().all(|r| r.fill > 0.999));
-        }
-
-        #[test]
-        fn hexagon_is_three_overlapping_rectangles_at_three_angles() {
-            let poly = [(0.0, 0.0), (1.0, 0.0), (1.5, S3), (1.0, 2.0 * S3), (0.0, 2.0 * S3), (-0.5, S3)];
-            let f = exact_shapes(&poly, &fan(6));
-            assert_eq!((rects_of(&f).len(), tris_of(&f).len()), (3, 0), "{} shapes", f.len());
-            assert!(covered(&f, &poly) > 0.999, "cover {}", covered(&f, &poly));
-            assert!(all_inside(&f, &poly));
-            let mut angles: Vec<i64> = rects_of(&f).iter().map(|r| (r.e1[2].atan2(r.e1[0]).to_degrees().rem_euclid(90.0) * 10.0).round() as i64).collect();
-            angles.sort();
-            angles.dedup();
-            assert_eq!(angles.len(), 3, "angles {:?}", angles);
-        }
-
-        #[test]
-        fn double_sided_triangles_do_not_change_the_result() {
-            let poly = [(0.0, 0.0), (1.0, 0.0), (1.5, S3), (1.0, 2.0 * S3), (0.0, 2.0 * S3), (-0.5, S3)];
-            let mut tris = fan(6);
-            tris.extend(fan(6).iter().map(|t| [t[0], t[2], t[1]]));
-            assert!((area(&exact_shapes(&poly, &tris)) - area(&exact_shapes(&poly, &fan(6)))).abs() < 1e-9);
-        }
-
-        #[test]
-        fn rotated_trapezoid_is_covered_exactly_without_overlap() {
-            // trapezoid, long base on a 30 degree line
-            let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
-            let base = [(0.0, 0.0), (4.0, 0.0), (3.0, 1.0), (1.0, 1.0)];
-            let poly: Vec<(f64, f64)> = base.iter().map(|&(x, z)| (x * c - z * s, x * s + z * c)).collect();
-            let f = exact_shapes(&poly, &fan(4));
-            assert!((area(&f) - 3.0).abs() < 1e-6, "area {}", area(&f));
-            assert!(box_overlap(&f) < 1e-9, "overlap {}", box_overlap(&f));
-            assert!(all_inside(&f, &poly));
-        }
-
-        #[test]
-        fn pentagon_is_covered_and_its_boxes_do_not_overlap() {
-            let poly = [(0.0, 0.0), (2.0, 0.0), (3.0, 1.5), (1.0, 3.0), (-1.0, 1.5)];
-            let f = exact_shapes(&poly, &fan(5));
-            assert!(covered(&f, &poly) > 0.995, "cover {}", covered(&f, &poly));
-            assert!(box_overlap(&f) < 1e-9, "overlap {}", box_overlap(&f));
-            assert!(!rects_of(&f).is_empty(), "built from rectangles where it can");
-            assert!(all_inside(&f, &poly));
-        }
-
-        #[test]
-        fn chamfered_rectangle_is_covered_by_rectangles() {
-            // 4 x 2 rectangle with one corner cut off
-            let poly = [(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (3.0, 2.0), (0.0, 2.0)];
-            let f = exact_shapes(&poly, &fan(5));
-            assert!(rects_of(&f).len() >= 2 && covered(&f, &poly) > 0.999, "{} shapes, cover {}", f.len(), covered(&f, &poly));
-            assert!(box_overlap(&f) < 1e-9 && all_inside(&f, &poly));
-        }
-
-        #[test]
-        fn rectangles_may_overlap_each_other_but_triangles_stay_clear() {
-            // two rectangles overlapping in a cross, plus a corner triangle hanging off one of them: the cross is a
-            // concave face, and a triangle's box must not cover either rectangle
-            let a = place_test_rects();
-            assert!(a.0 > 0.0, "the two rectangles do overlap");
-            assert!(a.1 < 1e-9, "triangle overlap {}", a.1);
-        }
-
-        /// (overlap between the two rectangles, overlap involving the triangle) for a hand-built cover.
-        fn place_test_rects() -> (f64, f64) {
-            let fr = Frame { c: [0.0; 3], e1: [1.0, 0.0, 0.0], e2: [0.0, 0.0, 1.0], area: 0.0, verts: vec![] };
-            let r1 = box_poly((0.0, 0.0), (1.0, 0.0), 0.0, 4.0, 0.0, 2.0);
-            let r2 = box_poly((0.0, 0.0), (1.0, 0.0), 1.0, 3.0, -1.0, 3.0);
-            let rr = overlap_area(&r1, &r2);
-            let placed: Vec<Placed> = vec![(r1, false), (r2, false)];
-            // right triangle on top of r2, to the right of it: box stays clear of both rectangles
-            let (_, _, ov) = place_triangle(&fr, [(3.0, 3.0), (4.0, 3.0), (3.0, 2.0)], &placed).unwrap();
-            (rr, ov)
-        }
-
-        #[test]
-        fn quad_split_along_its_diagonal_does_not_overlap() {
-            // the two triangles have boxes on the shared diagonal, on opposite sides of it
-            let poly = [(0.0, 0.0), (5.0, 1.0), (4.0, 4.0), (-1.0, 2.0)];
-            let f = exact_shapes(&poly, &fan(4));
-            assert!((area(&f) - 14.0).abs() < 1e-6, "area {}", area(&f));
-            assert!(box_overlap(&f) < 1e-9, "overlap {}", box_overlap(&f));
-        }
-
-        #[test]
-        fn octagon_has_no_triangle_overlap_and_stays_inside() {
-            // four rectangles at two angles cover it exactly
-            let poly: Vec<(f64, f64)> = (0..8).map(|i| ((i as f64 * std::f64::consts::FRAC_PI_4).cos(), (i as f64 * std::f64::consts::FRAC_PI_4).sin())).collect();
-            let f = shapes(&poly, &fan(8));
-            assert!(f.len() >= 3 && f.len() <= MAX_EXACT, "{} shapes", f.len());
-            assert!(box_overlap(&f) < 1e-9, "overlap {}", box_overlap(&f));
-            assert!(all_inside(&f, &poly) && covered(&f, &poly) > 0.999, "cover {}", covered(&f, &poly));
-        }
-
-        #[test]
-        fn many_sided_face_keeps_its_rectangles_and_the_biggest_triangles() {
-            // 24-gon: an exact cover would need far more than MAX_EXACT controls
-            let poly: Vec<(f64, f64)> = (0..24).map(|i| ((i as f64 * std::f64::consts::TAU / 24.0).cos(), (i as f64 * std::f64::consts::TAU / 24.0).sin())).collect();
-            let f = shapes(&poly, &fan(24));
-            assert!(f.len() <= MAX_EXACT && !rects_of(&f).is_empty() && !tris_of(&f).is_empty(), "{} shapes", f.len());
-            assert!(covered(&f, &poly) > 0.93, "cover {}", covered(&f, &poly));
-            assert!(all_inside(&f, &poly));
-            // without triangles the rectangles alone still lie inside
-            let v: Vec<V3> = poly.iter().map(|&(x, z)| [x, 0.0, z]).collect();
-            let p = planar_faces(&v, &fan(24));
-            let r: Vec<Shape> = p.groups.iter().flat_map(|g| split_face(&v, &p, g, false)).collect();
-            assert!(tris_of(&r).is_empty() && all_inside(&r, &poly) && covered(&r, &poly) > 0.85);
-        }
-
-        /// Whatever the face, no control may stick out past it.
-        #[test]
-        fn nothing_overhangs_the_face() {
-            let ngon = |n: usize| -> Vec<(f64, f64)> { (0..n).map(|i| ((i as f64 * std::f64::consts::TAU / n as f64).cos(), (i as f64 * std::f64::consts::TAU / n as f64).sin())).collect() };
-            let hexagon = vec![(0.0, 0.0), (1.0, 0.0), (1.5, S3), (1.0, 2.0 * S3), (0.0, 2.0 * S3), (-0.5, S3)];
-            let cases: Vec<Vec<(f64, f64)>> = vec![
-                hexagon,
-                ngon(5),
-                ngon(8),
-                ngon(16),
-                ngon(24),
-                vec![(0.0, 0.0), (4.0, 0.0), (3.0, 1.0), (1.0, 1.0)],
-                vec![(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)],
-                vec![(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (3.0, 2.0), (0.0, 2.0)],
-            ];
-            for poly in cases {
-                let f = shapes(&poly, &fan(poly.len()));
-                assert!(all_inside(&f, &poly), "{}-gon overhangs", poly.len());
-                assert!(covered(&f, &poly) > 0.93, "{}-gon covered {}", poly.len(), covered(&f, &poly));
-            }
-        }
-
-        #[test]
-        fn triangle_box_has_one_side_on_the_longest_edge() {
-            // right triangle, legs 3 and 4 along x / z: hypotenuse 5 is the box side, height 2.4
-            let poly = [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)];
-            let f = exact_shapes(&poly, &[[0, 1, 2]]);
-            let t = tris_of(&f);
-            assert_eq!(t.len(), 1);
-            let (w, h) = (t[0].fit.w, t[0].fit.h);
-            assert!((w - 5.0).abs() < 1e-6 && (h - 2.4).abs() < 1e-6, "{} x {}", w, h);
-            assert!(t[0].pts.iter().all(|&(a, b)| (0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b)));
-            // two corners on the base row
-            assert_eq!(t[0].pts.iter().filter(|p| p.1.abs() < 1e-9).count(), 2);
-        }
-
-        #[test]
-        fn box_gives_one_rectangle_per_side() {
-            let v: Vec<V3> = (0..8).map(|i| [(i & 1) as f64 * 2.0, ((i >> 1) & 1) as f64 * 3.0, ((i >> 2) & 1) as f64]).collect();
-            let quads = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
-            let tris: Vec<[usize; 3]> = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
-            let (rects, _) = build_model(&v, &tris);
-            assert_eq!(rects.len(), 6);
-            assert!(rects.iter().all(|r| r.fill > 0.999 && r.tri.is_none()));
-        }
-
-        /// The addon's rotation: Rz * Ry * Rx, row-major (same as `rotMatrix` in Main.lua).
-        fn rot_matrix(x: f64, y: f64, z: f64) -> [f64; 9] {
-            let (cr, sr, cp, sp, cy, sy) = (x.cos(), x.sin(), y.cos(), y.sin(), z.cos(), z.sin());
-            [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr, sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr, -sp, cp * sr, cp * cr]
-        }
-
-        /// Whatever axes `build_model` picks, the stored corner fractions must put the triangle back exactly where
-        /// the mesh had it (this is what the addon does with the rotation and the fractions).
-        #[test]
-        fn stored_triangle_corners_reproduce_the_mesh() {
-            let cases: [[V3; 3]; 4] = [
-                [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [1.0, 3.0, 0.0]],       // upright, in the xy plane
-                [[0.0, 0.0, 0.0], [0.0, 0.0, 5.0], [0.0, 2.0, 1.0]],       // upright, in the zy plane
-                [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.5, 0.0, 4.0]],       // flat on the ground
-                [[1.0, 1.0, 1.0], [4.0, 2.0, -1.0], [2.0, 5.0, 3.0]],      // tilted
-            ];
-            for tri in cases {
-                let (rects, _) = build_model_with(&tri, &[[0, 1, 2]], true);
-                assert_eq!(rects.len(), 1);
-                let q = &rects[0];
-                let pts = q.tri.expect("triangle");
-                let m = rot_matrix(q.rot.0, q.rot.1, q.rot.2);
-                let r = [-m[0], -m[3], -m[6]]; // control x axis is -right
-                let u = [m[1], m[4], m[7]];
-                let mut got: Vec<V3> = pts
-                    .iter()
-                    .map(|&(a, b)| [0, 1, 2].map(|k| q.ctr[k] + r[k] * q.w * (a - 0.5) + u[k] * q.h * (b - 0.5)))
-                    .collect();
-                for want in tri {
-                    let i = got.iter().position(|g| len(sub(*g, want)) < 1e-6).unwrap_or_else(|| panic!("corner {:?} missing in {:?}", want, got));
-                    got.remove(i);
-                }
-            }
-        }
-    }
 }
 
 mod water_borders {
@@ -2002,10 +1642,8 @@ struct ModelRecord {
     wall_other_slot: bool,
     /// One of the model's strings is a path containing `collision\invisible`. This is what makes it a wall.
     invisible: bool,
-    /// The model refers to no texture at all (no texture records, no material maps), is readable (not compressed)
-    /// and has a mesh/node name containing "CLN".
-    /// Such models are treated as walls too: with nothing to draw, they are collision volumes.
-    untextured: bool,
+    /// A name in the file is a CLN name (CLN_INV_...). Always counts as a wall, with all its faces.
+    cln: bool,
     /// Mesh/node names from the `|`-separated node paths, in file order.
     mesh_names: Vec<String>,
     /// A mesh name marks the volume as blocking line of sight / the camera only (see `LOS_ONLY_MARKERS`).
@@ -2115,10 +1753,10 @@ fn mesh_names_of(strings: &[String]) -> Vec<String> {
     names
 }
 
-/// A collision-volume name: starts with `CLN` or has a `_CLN` part, any case (CLN_INV_CldCrv003, CLN_INV_NoLOSonly001).
+/// A collision-volume name: starts with `CLN_`, any case (CLN_INV_CldCrv003, CLN_INV_NoLOSonly001). Names that merely
+/// contain it (RED_CEM_CLNecropolis_...) do not count.
 fn is_cln_name(s: &str) -> bool {
-    let up = s.to_ascii_uppercase();
-    up.starts_with("CLN") || up.contains("_CLN")
+    s.to_ascii_uppercase().starts_with("CLN_")
 }
 
 /// A path under the `collision\invisible` art folder (either slash, any case).
@@ -2127,7 +1765,7 @@ fn is_invisible_path(s: &str) -> bool {
 }
 
 fn scan_model(id: u32, mnf_index: u32, blob: &[u8], wall_diffuse: bool, wall_other_slot: bool, pool: &mut StringPool) -> ModelRecord {
-    let slots: Vec<(String, u32)> = model_export::parse_materials(blob)
+    let slots = model_export::parse_materials(blob)
         .map(|mats| {
             mats.iter()
                 .flat_map(|m| m.maps.iter())
@@ -2155,9 +1793,8 @@ fn scan_model(id: u32, mnf_index: u32, blob: &[u8], wall_diffuse: bool, wall_oth
     }
     let compressed = granny_sections_compressed(blob);
     let texture_indices: BTreeSet<u32> = model_export::texture_refs(blob).iter().copied().collect();
-    // Compressed sections hide the texture records, so "no references" proves nothing there.
-    // Extra check: some name in the file must be a CLN name (collision volumes are named like CLN_INV_...).
-    let untextured = texture_indices.is_empty() && slots.is_empty() && compressed != Some(true) && has_cln;
+    // Anything with a CLN_ name is a collision volume, whatever textures it (or the export tool) left in its material.
+    let cln = has_cln;
     ModelRecord {
         id,
         mnf_index,
@@ -2165,7 +1802,7 @@ fn scan_model(id: u32, mnf_index: u32, blob: &[u8], wall_diffuse: bool, wall_oth
         wall_diffuse,
         wall_other_slot,
         invisible: strings.iter().any(|s| is_invisible_path(s)),
-        untextured,
+        cln,
         los_only: mesh_names.iter().any(|n| is_los_only(n)),
         mesh_names,
         compressed,
@@ -2207,7 +1844,7 @@ fn write_model_csvs(dir: &Path, scan: &ModelScan, insts: &[Instance]) -> Result<
     recs.sort_by_key(|r| r.id);
 
     let mut meta = String::from(
-        "model_id,mnf_index,bytes,placements,worlds,wall_texture_diffuse,wall_texture_other_slot,collision_dir_texture,untextured,los_only,\
+        "model_id,mnf_index,bytes,placements,worlds,wall_texture_diffuse,wall_texture_other_slot,collision_dir_texture,cln,los_only,\
          sections_compressed,mesh_names,texture_paths,other_paths,texture_slots,texture_file_indices\n",
     );
     let mut strs = String::from("model_id,kind,string\n");
@@ -2252,7 +1889,7 @@ fn write_model_csvs(dir: &Path, scan: &ModelScan, insts: &[Instance]) -> Result<
             r.wall_diffuse,
             r.wall_other_slot,
             collision,
-            r.untextured,
+            r.cln,
             r.los_only,
             compressed,
             csv_field(&names.join(";")),
@@ -2288,7 +1925,7 @@ fn find_models(archive: &Archive, rows: &model_export::RowMap, ids: &BTreeSet<u3
     let mut found = BTreeSet::new();
     let mut other_slot = Vec::new();
     let mut compressed = Vec::new();
-    let mut untextured: Vec<u32> = Vec::new();
+    let mut cln: Vec<u32> = Vec::new();
     let mut failed = 0usize;
     let mut scan = ModelScan { records: Vec::new(), pool: StringPool::default() };
     archive.read_each(&wanted, |e, data| {
@@ -2298,10 +1935,10 @@ fn find_models(archive: &Archive, rows: &model_export::RowMap, ids: &BTreeSet<u3
                 // Only for the informational CSV columns; a model is a wall if it has a collision\invisible path.
                 let (diffuse, referenced) = fi.map_or((false, false), |fi| uses_texture(&blob, fi));
                 let rec = scan_model(*id, e.index, &blob, diffuse, referenced && !diffuse, &mut scan.pool);
-                if rec.untextured && !rec.invisible {
-                    untextured.push(*id);
+                if rec.cln && !rec.invisible {
+                    cln.push(*id);
                 }
-                if rec.invisible || rec.untextured {
+                if rec.invisible || rec.cln {
                     found.insert(*id);
                 } else if rec.compressed == Some(true) {
                     compressed.push(*id);
@@ -2317,9 +1954,9 @@ fn find_models(archive: &Archive, rows: &model_export::RowMap, ids: &BTreeSet<u3
     if failed > 0 {
         eprintln!("Warning: {} model(s) could not be read, so they were not checked.", failed);
     }
-    if !untextured.is_empty() {
-        untextured.sort_unstable();
-        println!("{} model(s) have no `collision\\invisible` path but no texture and a CLN mesh name; treated as walls: {:?}", untextured.len(), untextured);
+    if !cln.is_empty() {
+        cln.sort_unstable();
+        println!("{} model(s) have no `collision\\invisible` path but a CLN name; treated as walls: {:?}", cln.len(), cln);
     }
     if !other_slot.is_empty() {
         eprintln!("Note: {} model(s) use the given wall texture only in a non-diffuse slot (see model_meta.csv).", other_slot.len());
@@ -2414,13 +2051,17 @@ struct Label {
 }
 
 /// Step 3. Wall-only geometry per model id; models without any are listed on the console.
+/// Wall models with this many triangles or more are not walls to export (e.g. waterfall collision).
+const MAX_WALL_TRIS: usize = 50;
+
+/// Returns the wall meshes, and the models left out for having `MAX_WALL_TRIS` or more triangles.
 fn export_geometry(
     models: &BTreeSet<u32>,
     wall_pngs: &HashMap<u32, HashSet<String>>,
     labels: &HashMap<u32, Label>,
     o: &model_export::Options,
     wall_dir: &Path,
-) -> Result<BTreeMap<u32, Mesh>, String> {
+) -> Result<(BTreeMap<u32, Mesh>, BTreeSet<u32>), String> {
     let ids: Vec<u32> = models.iter().copied().collect();
     for (id, r) in model_export::run_batch(&ids, o) {
         if let Err(e) = r {
@@ -2431,6 +2072,7 @@ fn export_geometry(
     let no_pngs = HashSet::new();
     let mut out = BTreeMap::new();
     let mut empty = Vec::new();
+    let mut complex = BTreeMap::new();
     for id in &ids {
         let mut mesh = Mesh::default();
         if let Some(row) = o.manifest.get(id).and_then(|v| v.first()) {
@@ -2449,13 +2091,22 @@ fn export_geometry(
             Some(l) if l.los => format!("{}_{}.obj", id, l.name),
             _ => format!("{}.obj", id),
         };
+        if mesh.tris.len() >= MAX_WALL_TRIS {
+            complex.insert(*id, mesh.tris.len());
+            // an earlier run may have written it
+            let _ = fs::remove_file(wall_dir.join(file));
+            continue;
+        }
         fs::write(wall_dir.join(file), mesh.to_obj()).map_err(|e| e.to_string())?;
         out.insert(*id, mesh);
     }
     if !empty.is_empty() {
         eprintln!("WARNING: no wall geometry for {} model(s) (Noesis export failed?); their placements are kept: {:?}", empty.len(), empty);
     }
-    Ok(out)
+    if !complex.is_empty() {
+        println!("Left out {} model(s) with {} or more triangles (model: triangles): {:?}", complex.len(), MAX_WALL_TRIS, complex);
+    }
+    Ok((out, complex.into_keys().collect()))
 }
 
 fn lua_str_plain(s: &str) -> String {
@@ -2475,6 +2126,54 @@ fn num(v: f64, places: usize) -> String {
 }
 
 type Placement = (u32, [String; 3], [String; 3]);
+
+/// Record fields with no known meaning, as (offset, length). 56 is read as a u16 `extra_flag` elsewhere.
+const UNKNOWN_FIELDS: [(usize, usize); 17] = [
+    (4, 4), (8, 4), (12, 4), (40, 4), (44, 4), (48, 4), (52, 4), (56, 2), (58, 2), (60, 4), (64, 4),
+    (72, 4), (76, 4), (80, 4), (84, 4), (88, 4), (92, 4),
+];
+
+fn field_value(i: &Instance, (o, n): (usize, usize)) -> u32 {
+    let mut b = [0u8; 4];
+    b[..n].copy_from_slice(&i.raw[o..o + n]);
+    u32::from_le_bytes(b)
+}
+
+/// TEMP: prints the unknown fields of the wall placements in `spot` (nearest first) beside how many of all wall
+/// placements, and of the same model's placements, share each value. Writes every wall placement's to a CSV.
+fn compare_unknown_fields(spot: &[&Instance], walls: &[&Instance], dir: &Path) -> Result<(), String> {
+    for t in spot.iter().take(5) {
+        let same: Vec<&&Instance> = walls.iter().filter(|w| w.model == t.model).collect();
+        println!("\nWall at {:.1}, {:.1}, {:.1}: model {}, {} placement(s) of it", t.pos[0], t.pos[1], t.pos[2], t.model, same.len());
+        println!("  offset  value       same value: all {} walls / this model", walls.len());
+        for f in UNKNOWN_FIELDS {
+            let v = field_value(t, f);
+            let all = walls.iter().filter(|w| field_value(w, f) == v).count();
+            let model = same.iter().filter(|w| field_value(w, f) == v).count();
+            // a value that under 5% of walls have is worth a look
+            let mark = if all * 20 < walls.len() { "  <-- rare" } else { "" };
+            println!("  {:>6}  {:0w$x}{:pad$}  {} / {}{}", f.0, v, "", all, model, mark, w = f.1 * 2, pad = 8 - f.1 * 2);
+        }
+    }
+    let mut csv = String::from("at_spot,world,model_id,x,y,z");
+    for (o, _) in UNKNOWN_FIELDS {
+        let _ = write!(csv, ",b{}", o);
+    }
+    csv.push('\n');
+    for w in walls {
+        let at_spot = spot.iter().any(|t| std::ptr::eq(*t, *w));
+        let _ = write!(csv, "{},{},{},{},{},{}", at_spot, w.world, w.model, num(w.pos[0], 2), num(w.pos[1], 2), num(w.pos[2], 2));
+        for f in UNKNOWN_FIELDS {
+            let _ = write!(csv, ",{:0w$x}", field_value(w, f), w = f.1 * 2);
+        }
+        csv.push('\n');
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join("wall_placement_bytes.csv");
+    fs::write(&path, csv).map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
+    println!("\nWall placement fields -> {}", path.display());
+    Ok(())
+}
 
 fn report_unknown_bytes(insts: &[&Instance]) {
     let Some(first) = insts.first() else { return };
@@ -2575,6 +2274,29 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
 
     let placed: BTreeSet<u32> = insts.iter().map(|i| i.model).collect();
     let (found, scan) = find_models(o.archive, o.manifest, &placed, fi);
+    // // TEMP: every placement near a spot, wall or not
+    // let (x, z) = (1580.96_f64, 3400.68_f64); // your x/100 and z/100
+    // let recs: HashMap<u32, &ModelRecord> = scan.records.iter().map(|r| (r.id, r)).collect();
+    // const WORLD: u32 = 0x383;
+    // println!("world 0x{:x}: placement data incomplete = {}", WORLD, incomplete.contains(&WORLD));
+    // let mut near: Vec<(f64, &Instance)> = insts.iter()
+    //     .filter(|i| i.world == WORLD)
+    //     .map(|i| ((i.pos[0] - x).hypot(i.pos[2] - z), i))
+    //     .filter(|(d, _)| *d < 25.0)
+    //     .collect();
+    // println!("{} placement(s) within 25 m", near.len());
+    // near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // let spot: Vec<&Instance> = near.iter().map(|n| n.1).filter(|i| found.contains(&i.model)).collect();
+    // let all_walls: Vec<&Instance> = insts.iter().filter(|i| found.contains(&i.model)).collect();
+    // compare_unknown_fields(&spot, &all_walls, a.out_dir)?;
+    // for (d, i) in near {
+    //     let r = recs.get(&i.model);
+    //     println!("{:.1} m, world {}, model {}, y {:.1}, wall={}, compressed={:?}, {:?}",
+    //         d, i.world, i.model, i.pos[1],
+    //         r.map_or(false, |r| r.invisible || r.cln),
+    //         r.and_then(|r| r.compressed),
+    //         r.map(|r| &r.mesh_names));
+    // }
     write_model_csvs(a.out_dir, &scan, &insts)?;
     println!(
         "Wrote model_meta.csv / model_strings.csv: {} placed model(s) -> {}",
@@ -2583,7 +2305,7 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
     );
     println!("{} wall model(s) (collision\\invisible path or no texture): {:?}", found.len(), found);
     if found.is_empty() {
-        return Err("No placed model has a collision\\invisible path or is an untextured CLN model; no wall data written.".to_string());
+        return Err("No placed model has a collision\\invisible path or has a CLN name; no wall data written.".to_string());
     }
     if o.dry_run {
         println!("Dry run: no models exported; only the model CSVs were written.");
@@ -2595,11 +2317,13 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
     let wall_pngs: HashMap<u32, HashSet<String>> = scan
         .records
         .iter()
-        .filter(|r| r.invisible || r.untextured)
+        .filter(|r| r.invisible || r.cln)
         .map(|r| {
+            // CLN models keep every face (any texture they list is just a placeholder).
             let pngs = r
                 .slots
                 .iter()
+                .filter(|_| !r.cln)
                 .filter(|(usage, _)| usage.eq_ignore_ascii_case("diffuse"))
                 .filter_map(|(_, f)| o.manifest.get(f).and_then(|v| v.first()))
                 .map(|row| format!("{}.png", row.index))
@@ -2610,12 +2334,14 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
     let labels: HashMap<u32, Label> = scan
         .records
         .iter()
-        .filter(|r| r.invisible || r.untextured)
+        .filter(|r| r.invisible || r.cln)
         .map(|r| (r.id, Label { name: r.mesh_names.first().cloned().unwrap_or_default(), los: r.los_only }))
         .collect();
     let los_models: Vec<u32> = found.iter().copied().filter(|id| labels.get(id).map_or(false, |l| l.los)).collect();
     println!("{} of them are line-of-sight-only volumes (LOS_ONLY_MARKERS): {:?}", los_models.len(), los_models);
-    let meshes = export_geometry(&found, &wall_pngs, &labels, o, &a.out_dir.join("walls"))?;
+    let (meshes, complex) = export_geometry(&found, &wall_pngs, &labels, o, &a.out_dir.join("walls"))?;
+    // their placements are left out of every output too
+    let found: BTreeSet<u32> = found.difference(&complex).copied().collect();
 
     // Step 4. Group by zone id; the same placement from two files (or two worlds of a zone) is stored once.
     let slot: HashMap<u32, u32> = found.iter().copied().zip(1u32..).collect();

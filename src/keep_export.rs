@@ -84,7 +84,7 @@ fn split_rows<'a>(data: &'a [u8], what: &str) -> Result<Vec<&'a [u8]>, String> {
     Ok(rows)
 }
 
-fn parse_pieces(data: &[u8]) -> Result<HashMap<i32, u32>, String> {
+pub fn parse_pieces(data: &[u8]) -> Result<HashMap<i32, u32>, String> {
     let mut map = HashMap::new();
     for row in split_rows(data, "pieces (1146)")? {
         let key = be_i32(row, 32)?;
@@ -229,4 +229,4 @@ pub fn run(a: &KeepArgs) -> Result<PathBuf, String> {
         n_keeps, n_inst, n_unknown, a.out_file.display()
     );
     Ok(a.out_file.to_path_buf())
-}
+}

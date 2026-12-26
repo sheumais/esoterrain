@@ -3,6 +3,7 @@ mod out;
 mod landfile;
 mod lodmesh;
 mod manifest;
+mod manifest_table;
 mod colourmap;
 mod placement;
 mod worldlut;
@@ -21,9 +22,18 @@ mod world_models;
 mod terrain_textures;
 mod model_summary;
 mod terrain_layers;
+mod terrain_blend;
 mod find_ids;
 mod mnf_diff;
 mod invisible_walls;
+mod psb2;
+mod psb2_export;
+mod hk_tagfile;
+mod havok_check;
+mod oodle1;
+mod source_tree;
+mod sky;
+mod weather_sets;
 
 use landfile::{fixed_channel_range, save_rgb_from_channels, LandFile, RawBigImage, RawTile};
 use archive::Archive;
@@ -79,6 +89,8 @@ struct Args {
     keep_key: Option<u32>,
     keep_list: bool,
     audio_list: bool,
+    sky_lut: bool,
+    sky_export: bool,
     audio_index: bool,
     alliance: Option<String>,
     no_auto_variants: bool,
@@ -97,6 +109,12 @@ struct Args {
     invisible_walls: bool,
     wall_texture: u32,
     no_water_borders: bool,
+    manifest_table: bool,
+    no_read: bool,
+    skip_first: usize,
+    source_tree: bool,
+    source_filter: Option<String>,
+    export_psb2: bool,
 }
 
 fn parse_int_arg(s: &str) -> u32 {
@@ -283,6 +301,8 @@ Options:\n  \
 --creature-lut       Export the creatures table, creature models and creature textures table and write luts/creatures_lut.csv\n \
 --keep-lut           Export the keeps table (0x5a) and write luts/keeps_lut.csv\n \
 --audio-lut          Export the audio name table (manifest ids 0x00000003 + 0x20000008) and write luts/audio.csv, plus the FxSoundDef (0x1e), PSBToAudioMappingDef (0x55)\n                       and GlobalAudioDef (0x86) tables with their hashes resolved to names: luts/audio_fx_sound.csv, audio_psb_mapping.csv, audio_global.csv\n \
+--sky-lut            Export the sky and weather tables (0x87, 0x8c, 0x93, 0x94) and write luts/sky_lut.csv, weather_lut.csv, weather_set_lut.csv,\n                       zone_weather_lut.csv and sky_textures_lut.csv (also part of --all-luts)\n \
+--sky-export         Write the sky tables and every texture they reference into one folder, export/sky/, for the sky viewer page\n \
 --audio-index        Join the audio names to the sound files: parse every Wwise bank (HIRC) in the readable archives and write luts/audio_name_to_file.csv\n                       (switch group=value -> media id -> manifest entry) and luts/audio_event_to_file.csv (events, where a bank has them). Needs the manifest only\n \
 --item-lut           Export the item visual templates (0x58), part materials (0x50), materials (0x05) and item names (0x171) tables and write luts/items_lut.csv\n \
 --terrain-textures  Parse the terrain texture table (file id 0x29), export every texture it references into export/terrain_textures/\n                       and write luts/terrain_textures_lut.csv. Textures already exported are skipped, so it can be re-run/resumed.\n                       Archives needing fewer than 10 of the textures are exported file-by-file instead of as a whole archive\n \
@@ -296,7 +316,7 @@ Options:\n  \
 --find-any           Probe every manifest entry, not just category 0x6xxxxxxx tables (slow)\n \
 --find-window <n>    Bytes at the start of each row to scan (default 256)\n \
 --find-top <n> / --find-dump <n>  Columns printed (default 15) / columns dumped to luts/find_ids/*.csv (default 3)\n \
---terrain-layers <world>  Export the terrain layer table (0x44) and stitch one world into export/world_0x<id>/terrain_layers/:\n                       one k<kind>_ids.png per kind (colour = layer id) plus k<kind>_legend.csv; kind 2 is the zone map and its legend has the zone names\n \
+--terrain-layers <world>  Export the terrain layer table (0x44) and stitch one world into export/world_0x<id>/terrain_layers/:\n                       one k<kind>_ids.png per kind (colour = layer id) plus k<kind>_legend.csv; kind 2 is the zone map and its legend has the zone names; zone_sky.csv joins the kind-3\n                       (weather) areas to their weather and sky ids\n \
 --terrain-layer-split <kinds|all>  With --terrain-layers: also write k<kind>_layers/id_<id>.png (one full-size mask per layer id) + index.csv
 --terrain-layer-id <kind>:<id>[,...]  With --terrain-layers: only write these ids (implies a split for their kinds)
 --world-model-lut    For EVERY world: export its placement files and write luts/worlds/world_0x<id>.csv\n  \
@@ -305,6 +325,13 @@ Options:\n  \
                        rotations in every world, grouped by zone id -> export/invisible_walls/. --cell-size/--noesis/--dry-run apply\n \
 --wall-texture <n>   With --invisible-walls: MNF index of the diffuse .dds (default 1046383)\n \
 --no-water-borders   With --invisible-walls: do not write the borders between touching water bodies of different layer ids (Data/WaterBorders_NN.lua, water_borders.csv)\n \
+--source-tree        Browse files by the original art paths found inside them (export/source_tree/: tree\\ of hard links,\n                       _files\\, paths.csv). Reads every file. --dry-run writes only paths.csv and prints the sizes\n \
+--source-size        Total disk space --source-tree would need, by type; exports nothing (same as --source-tree --dry-run)\n  \
+--source-filter <t>  With --source-tree: only paths containing this text, e.g. \\Redguard\\\n \
+--export-psb2        Write every particle effect into export/psb2/ as <manifest index>.psb2, plus index.csv. Reads every file.\n  \
+--manifest-table     Write the whole manifest as CSV with every row labelled (what it is, world/cell, mesh and texture paths, particle effects, collision, what uses it)\n                       into export/manifest_table/: manifest_table.csv, manifest_unknown.csv (rows still to work out) and\n                       manifest_groups.csv (counts per type). Reads every file, so it is slow. --dry-run shows how much\n \
+--no-read            With --manifest-table: label from the manifest ids and tables only, without reading each file (quick)\n \
+--skip-first <n>     With --manifest-table: ignore this many entries at the start of the manifest (default 1149; 0 = none)\n \
 --diff-mnf <old.mnf> Compare --mnf (the new one) with an older .mnf (or its eso_mnf.csv dump) and export every file whose Hash + Size was not in the old one;\n                       archive 0 is ignored. Written to export/mnf_diff/files/, plus export/mnf_diff/diff.csv listing them.\n                       --oodle/--dry-run apply (--dry-run only prints the counts)\n                       Only model/artwork entries (Unk1 == 0) are kept; cell, terrain, placement and table files are left out unless --diff-all-types is given. Models (.gr2) are named after their mesh instead of their index\n \
 --model-summary      Read every luts/worlds/world_0x<id>.csv and write luts/model_usage_summary.csv (each model: total count, worlds it appears in)\n                       and luts/model_manifest_entries.csv (the raw manifest line(s) for each model). Also runs automatically after --world-model-lut / --all-luts\n \
 --worlds <list>      With --world-model-lut: only these worlds (comma-separated, hex or decimal)\n \
@@ -350,6 +377,8 @@ fn parse_args() -> Args {
     let mut keeps = false;
     let mut keep_list = false;
     let mut audio_list = false;
+    let mut sky_lut = false;
+    let mut sky_export = false;
     let mut audio_index = false;
     let mut keep_key = None;
     let mut alliance: Option<String> = None;
@@ -370,6 +399,12 @@ fn parse_args() -> Args {
     let mut invisible = false;
     let mut wall_texture = invisible_walls::DEFAULT_TEXTURE_INDEX;
     let mut no_water_borders = false;
+    let mut table_on = false;
+    let mut no_read = false;
+    let mut skip_first = manifest_table::SKIP_FIRST;
+    let mut tree_on = false;
+    let mut source_filter = None;
+    let mut export_psb2 = false;
 
     let mut i = 0;
     while i < raw.len() {
@@ -400,10 +435,13 @@ fn parse_args() -> Args {
             "--item-lut" => item_list = true,
             "--keep-lut" => keep_list = true,
             "--audio-lut" => audio_list = true,
+            "--sky-lut" => sky_lut = true,
+            "--sky-export" => sky_export = true,
             "--audio-index" => audio_index = true,
             "--size-map" => size_map = true,
             "--world-model-lut" => world_model_lut = true,
             "--with-rot" => lut_rot = true,
+            "--export-psb2" => export_psb2 = true,
             "--all-luts" => all_luts = true,
             "--model-summary" => model_summary = true,
             "--terrain-textures" => terrain_textures = true,
@@ -478,6 +516,12 @@ fn parse_args() -> Args {
                 }
             }
             "--diff-all-types" => diff_all_types = true,
+            "--manifest-table" => table_on = true,
+            "--no-read" => no_read = true,
+            "--source-tree" => tree_on = true,
+            "--source-size" => { tree_on = true; dry_run = true; }
+            "--source-filter" => { i += 1; source_filter = Some(raw.get(i).cloned().expect("--source-filter needs some text")); }
+            "--skip-first" => { i += 1; skip_first = parse_int_arg(raw.get(i).expect("--skip-first needs a count")) as usize; }
             "--invisible-walls" => invisible = true,
             "--no-water-borders" => no_water_borders = true,
             "--wall-texture" => { i += 1; wall_texture = parse_int_arg(raw.get(i).expect("--wall-texture needs an MNF index")); }
@@ -575,7 +619,7 @@ fn parse_args() -> Args {
         i += 1;
     }
 
-    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || room_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() || invisible {
+    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || room_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() || invisible || table_on || tree_on || export_psb2 || sky_lut || sky_export {
         0
     } else {
         let world_str: &String = match positional.len() {
@@ -626,6 +670,8 @@ fn parse_args() -> Args {
         keep_key,
         keep_list,
         audio_list,
+        sky_lut,
+        sky_export,
         audio_index,
         alliance,
         no_auto_variants,
@@ -644,6 +690,12 @@ fn parse_args() -> Args {
         invisible_walls: invisible,
         wall_texture,
         no_water_borders,
+        manifest_table: table_on,
+        no_read,
+        skip_first,
+        source_tree: tree_on,
+        source_filter,
+        export_psb2,
     }
 }
 
@@ -777,7 +829,7 @@ fn audio_match(archive: &Archive) -> Result<manifest::TableMatch, String> {
 /// `--audio-index`: name -> file. Reads the audio name table, every bank in a readable archive (Unk1 0x20000002, plus the
 /// 0x20000008 entries, which include the init bank and the big bank that holds events) and joins the HIRC graph to the
 /// manifest. Archives >= 242 are not readable: their entries are listed with accessible = 0 but never read.
-fn build_audio_index(archive: &Archive) -> Result<(), String> {
+fn build_audio_index(archive: &Archive, out_dir: &Path) -> Result<(), String> {
     use audio_index::{LoadedBank, MnfRow};
     let m = audio_match(archive)?;
     let data = archive.read(m.index).map_err(|e| format!("Audio table: {}", e))?;
@@ -829,9 +881,9 @@ fn build_audio_index(archive: &Archive) -> Result<(), String> {
     let known = |h: u32| idx.known(h);
     let is_group = |h: u32| idx.is_group(h);
     let names = audio_index::Names { name: &name, known: &known, events: idx.events(), is_group: &is_group };
-    let rep = audio_index::build(&banks, &rows, &names, Path::new(LUT_DIR)).map_err(|e| format!("Error writing audio index: {}", e))?;
+    let rep = audio_index::build(&banks, &rows, &names, out_dir).map_err(|e| format!("Error writing audio index: {}", e))?;
     println!("Wrote {} compact rows (audio_name_to_media.csv), {} full-path rows (audio_name_to_file.csv); resolved {} of {} events -> {}/",
-        rep.compact_rows, rep.rows, rep.events_found, idx.events().len(), LUT_DIR);
+        rep.compact_rows, rep.rows, rep.events_found, idx.events().len(), out_dir.display());
     println!("  distinct names (outermost switch group=value) with at least one file row: {}", rep.compact_names);
     println!("  banks with HIRC: {}, distinct media ids referenced: {}", rep.banks_with_hirc, rep.total_media);
     println!("  containers not parsed: {} by HIRC type {:?}  (raw bytes in audio_index_unparsed.csv)", rep.unparsed_containers, rep.unparsed_by_type);
@@ -901,6 +953,78 @@ const ITEM_TABLES: [(u32, &str); 4] = [
     (items::ITEM_VISUAL_TEMPLATE_DEF, "item visual templates"),
     (items::ITEM_NAME_TABLE_DEF, "item names"),
 ];
+
+fn sky_tables(archive: &Archive) -> Result<sky::Tables, String> {
+    let mut out: sky::Tables = Default::default();
+    for (i, (fi, label, _)) in sky::TABLES.iter().enumerate() {
+        let m = table_match(archive, *fi, label)?;
+        out[i] = table_bytes(archive, &m, label)?;
+    }
+    Ok(out)
+}
+
+fn run_sky_luts(archive: &Archive, rows: &model_export::RowMap, args: &Args) -> Result<(), String> {
+    if args.dry_run {
+        let mut plan = Vec::new();
+        for (fi, label, _) in sky::TABLES.iter() {
+            plan.push(table_match(archive, *fi, label)?.index);
+        }
+        plan.push(table_match(archive, weather_sets::WEATHER_SET_FILE_INDEX, "weather set table")?.index);
+        print_plan(archive, "table", &plan);
+        return Ok(());
+    }
+    let tables = sky_tables(archive)?;
+    sky::write_luts(&tables, rows, Path::new(LUT_DIR))?;
+    let (data, skies) = weather_set_table(archive, &tables[3])?;
+    let n = weather_sets::write_lut(&weather_sets::parse(&data)?, &skies, &Path::new(LUT_DIR).join("weather_set_lut.csv"))?;
+    println!("Wrote {} weather sets -> {}/weather_set_lut.csv", n, LUT_DIR);
+    // the other sky LUTs are still good if this one fails
+    if let Err(e) = write_zone_weather(archive, &tables[3], Path::new(LUT_DIR)) {
+        eprintln!("Warning: {} not written: {}", weather_sets::ZONE_WEATHER_NAME, e);
+    }
+    Ok(())
+}
+
+/// The weather set table's bytes and the weather -> sky map.
+fn weather_set_table(archive: &Archive, weather_def: &[u8]) -> Result<(Vec<u8>, weather_sets::WeatherSkies), String> {
+    let m = table_match(archive, weather_sets::WEATHER_SET_FILE_INDEX, "weather set table")?;
+    let data = table_bytes(archive, &m, "Weather set")?;
+    Ok((data, weather_sets::weather_skies(weather_def)?))
+}
+
+/// `zone_weather_lut.csv` in `dir`: every world's weather areas under their zone names, for the sky viewer.
+fn write_zone_weather(archive: &Archive, weather_def: &[u8], dir: &Path) -> Result<(), String> {
+    let (set_data, skies) = weather_set_table(archive, weather_def)?;
+    let sets = weather_sets::parse(&set_data)?;
+
+    let layers = table_match(archive, terrain_layers::TERRAIN_LAYER_FILE_INDEX, "terrain layer table")?;
+    let layer_data = table_bytes(archive, &layers, "Terrain layer")?;
+    let areas = terrain_layers::layer_areas(&layer_data, weather_sets::WEATHER_LAYER_KIND)?;
+
+    let world = table_match(archive, manifest::WORLD_LUT_FILE_INDEX, "world table")?;
+    let (worlds, _) = worldlut::parse(&table_bytes(archive, &world, "World LUT")?).map_err(|e| e.to_string())?;
+    let zone_names = lang_group(archive, worldlut::ZONE_NAME_GROUP);
+    let names = worlds
+        .into_iter()
+        .map(|w| (w.world_id, (zone_names.get(&w.zone_id).cloned().unwrap_or_default(), w.name)))
+        .collect();
+
+    let (csv, zones) = weather_sets::zone_weather_csv(&areas, &sets, &skies, &names);
+    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create '{}': {}", dir.display(), e))?;
+    let path = dir.join(weather_sets::ZONE_WEATHER_NAME);
+    std::fs::write(&path, csv).map_err(|e| format!("{}: {}", path.display(), e))?;
+    println!("Wrote {} zones -> {}", zones, path.display());
+    Ok(())
+}
+
+/// `zone_sky.csv` beside the terrain layer legends of one world.
+fn write_zone_sky(archive: &Archive, dir: &Path) -> Result<(), String> {
+    let m = table_match(archive, sky::WEATHER_DEF, "WeatherDef")?;
+    let (data, skies) = weather_set_table(archive, &table_bytes(archive, &m, "WeatherDef")?)?;
+    let n = weather_sets::write_zone_sky(dir, &weather_sets::parse(&data)?, &skies)?;
+    println!("Wrote {} weather area(s) -> {}", n, dir.join("zone_sky.csv").display());
+    Ok(())
+}
 
 /// World, model, creature, item and keep LUTs: every table is read by its entry index, en.lang once.
 fn run_core_luts(archive: &Archive, rows: &model_export::RowMap, args: &Args) -> Result<(), String> {
@@ -1002,7 +1126,12 @@ fn run_terrain_layers(archive: &Archive, args: &Args, world: u32) -> Result<(), 
     let out_dir = Path::new(FINAL_EXPORT_DIR).join(format!("world_0x{:x}", world)).join("terrain_layers");
     let surface = surface_map(archive);
     terrain_layers::run(&data, lang, world, &out_dir,
-        &terrain_layers::Split { kinds: args.tl_split.clone(), only: args.tl_only.clone() }, &surface)
+        &terrain_layers::Split { kinds: args.tl_split.clone(), only: args.tl_only.clone() }, &surface)?;
+    // a world without a k3 layer still gets its terrain layers
+    if let Err(e) = write_zone_sky(archive, &out_dir) {
+        eprintln!("Warning: zone_sky.csv not written: {}", e);
+    }
+    Ok(())
 }
 
 /// Parse the terrain texture table (file id 0x29), write every texture it references to export/terrain_textures
@@ -1314,16 +1443,41 @@ fn main() {
 
     if args.all_luts {
         let mut failed: Vec<&str> = Vec::new();
-        println!("===== [1/2] world, model, creature, item and keep LUTs =====");
+        println!("===== [1/3] world, model, creature, item and keep LUTs =====");
         if let Err(e) = run_core_luts(&archive, &rows, &args) { eprintln!("{}", e); failed.push("world/model/creature/item/keep LUTs"); }
-        println!("\n===== [2/2] per-world model LUTs =====");
+        println!("\n===== [2/3] per-world model LUTs =====");
         if let Err(e) = run_world_model_lut(&archive, &args) { eprintln!("{}", e); failed.push("per-world model LUTs"); }
+        println!("\n===== [3/3] sky and weather LUTs =====");
+        if let Err(e) = run_sky_luts(&archive, &rows, &args) { eprintln!("{}", e); failed.push("sky LUTs"); }
         if failed.is_empty() {
             println!("\nAll LUTs written to {}.", LUT_DIR);
             return;
         }
         eprintln!("\nFailed: {}", failed.join(", "));
         std::process::exit(1);
+    }
+
+    if args.sky_export {
+        // the tables are read even on a dry run: the texture list comes from them
+        let dest = Path::new(FINAL_EXPORT_DIR).join("sky");
+        let done = sky_tables(&archive).and_then(|t| {
+            sky::export(&archive, &t, &rows, &dest, args.dry_run)?;
+            if !args.dry_run {
+                let (data, _) = weather_set_table(&archive, &t[3])?;
+                std::fs::write(dest.join(weather_sets::EXPORT_NAME), data).map_err(|e| e.to_string())?;
+                if let Err(e) = write_zone_weather(&archive, &t[3], &dest) {
+                    eprintln!("Warning: {} not written: {}", weather_sets::ZONE_WEATHER_NAME, e);
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = done { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.sky_lut {
+        if let Err(e) = run_sky_luts(&archive, &rows, &args) { eprintln!("{}", e); std::process::exit(1); }
+        return;
     }
 
     if args.model_summary {
@@ -1343,6 +1497,27 @@ fn main() {
 
     if args.terrain_textures {
         if let Err(e) = run_terrain_textures(&archive, &rows, &args) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.source_tree {
+        let out_dir = Path::new(FINAL_EXPORT_DIR).join("source_tree");
+        let a = source_tree::RunArgs { archive: &archive, skip: args.skip_first, out_dir: &out_dir, filter: args.source_filter.clone(), dry_run: args.dry_run };
+        if let Err(e) = source_tree::run(&a) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.export_psb2 {
+        let out_dir = Path::new(FINAL_EXPORT_DIR).join("psb2");
+        let a = psb2_export::RunArgs { archive: &archive, out_dir: &out_dir, dry_run: args.dry_run };
+        if let Err(e) = psb2_export::run(&a) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.manifest_table {
+        let out_dir = Path::new(FINAL_EXPORT_DIR).join("manifest_table");
+        let a = manifest_table::RunArgs { archive: &archive, skip: args.skip_first, out_dir: &out_dir, read: !args.no_read, dry_run: args.dry_run };
+        if let Err(e) = manifest_table::run(&a) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
 
@@ -1625,7 +1800,7 @@ fn main() {
     }
 
     if args.audio_index {
-        if let Err(e) = build_audio_index(&archive) { eprintln!("{}", e); std::process::exit(1); }
+        if let Err(e) = build_audio_index(&archive, Path::new(LUT_DIR)) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
 
@@ -1812,6 +1987,9 @@ fn main() {
         }
     }
 
+    let output_dir = Path::new(FINAL_EXPORT_DIR).join(format!("world_0x{:x}", args.world));
+    let mut blend = args.channels.is_none().then(|| terrain_blend::BlendExport::new(&output_dir));
+
     println!("\nReading cell files and accumulating raw channel data...");
     let mut scalar_images: HashMap<usize, RawBigImage> = HashMap::new();
     let mut vec3_images: HashMap<usize, (RawBigImage, RawBigImage, RawBigImage)> = HashMap::new();
@@ -1831,6 +2009,9 @@ fn main() {
                 Ok(None) => {}
                 Ok(Some(file)) => {
                     files_loaded += 1;
+                    if let Some(b) = blend.as_mut() {
+                        if let Err(msg) = b.add_cell(x, z, &file) { eprintln!("\tWarning: {}: {}", label, msg); errors += 1; }
+                    }
                 let col = x - min_x;
                     let row = max_z - z;
     
@@ -1912,10 +2093,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    let output_dir = Path::new(FINAL_EXPORT_DIR).join(format!(
-        "world_0x{:x}",
-        args.world,
-    ));
     if let Err(e) = std::fs::create_dir_all(&output_dir) {
         eprintln!("Failed to create output directory '{}': {}", output_dir.display(), e);
         std::process::exit(1);
@@ -2087,6 +2264,12 @@ fn main() {
         }
     } else {
         println!("\nNo colour map tiles found for this world.");
+    }
+
+    if let Some(b) = blend {
+        let lut = Path::new(LUT_DIR).join("terrain_textures_lut.csv");
+        let textures = Path::new(FINAL_EXPORT_DIR).join("terrain_textures");
+        if let Err(e) = b.finish(&lut, &textures) { eprintln!("Error writing terrain blend data: {}", e); }
     }
 
     write_placements(&archive, placement_match.as_ref(), &cell_pm, &output_dir);

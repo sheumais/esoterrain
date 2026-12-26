@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::archive::{self, Archive};
+use crate::oodle1::expand_gr2;
 use crate::out::Scratch;
 
 const REF_SIG: [u8; 28] = [
@@ -41,7 +42,7 @@ const REF_SIG: [u8; 28] = [
     0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
 ];
 const REF_FILE_INDEX_OFFSET: usize = 0x38;
-const REF_SCAN_LIMIT: usize = 1 << 20;
+const REF_SCAN_LIMIT: usize = 16 << 20; // an expanded (decompressed) file has its data at the end
 
 
 const SLOT_ROLES: &[&str] = &["diffuse", "normal", "specular"];
@@ -142,6 +143,7 @@ pub fn lookup_file_indexes(all: &RowMap, wanted: &HashSet<u32>) -> HashMap<u32, 
 }
 
 pub fn texture_refs(blob: &[u8]) -> Vec<u32> {
+    let blob = &*expand_gr2(blob);
     let end = blob.len().min(REF_SCAN_LIMIT);
     let scan = &blob[..end];
     let mut out = Vec::new();
@@ -166,6 +168,7 @@ pub fn texture_refs(blob: &[u8]) -> Vec<u32> {
 }
 
 pub fn texture_ref_sets(blob: &[u8]) -> Vec<Vec<u32>> {
+    let blob = &*expand_gr2(blob);
     let end = blob.len().min(REF_SCAN_LIMIT);
     let scan = &blob[..end];
     let mut all = Vec::new();
@@ -483,6 +486,7 @@ pub fn parse_materials(blob: &[u8]) -> Option<Vec<MatDef>> {
 }
 
 pub fn parse_materials_with(blob: &[u8], fill: Option<[u32; 3]>) -> Option<Vec<MatDef>> {
+    let blob = &*expand_gr2(blob);
     let g = Gr2::parse(blob)?;
     let (rs, ro) = g.root;
 
@@ -542,6 +546,7 @@ pub struct TriGroup {
 }
 
 pub fn tri_material_groups(blob: &[u8]) -> Option<Vec<TriGroup>> {
+    let blob = &*expand_gr2(blob);
     let g = Gr2::parse(blob)?;
     let (rs, ro) = g.root;
     let mc = g.u32(rs, ro + 84)?;
@@ -618,6 +623,7 @@ fn mesh_bbox(g: &Gr2, mesh: (u32, u32)) -> Option<([f32; 3], [f32; 3])> {
 
 /// Per-mesh info plus the skeleton's bone names.
 pub fn mesh_infos(blob: &[u8]) -> Option<(Vec<MeshInfo>, Vec<String>)> {
+    let blob = &*expand_gr2(blob);
     let g = Gr2::parse(blob)?;
     let (rs, ro) = g.root;
     let mc = g.u32(rs, ro + 84)?;
@@ -863,6 +869,7 @@ fn report_duplicate_material_names(mats: &[MatDef]) {
 }
 
 pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>)> {
+    let blob = &*expand_gr2(blob);
     let g = Gr2::parse(blob)?;
     let (rs, ro) = g.root;
     let mc = g.u32(rs, ro + 84)?;
@@ -883,7 +890,7 @@ pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>)> {
             let width = g.u32(tdef.0, o + 20)?.max(1);
             let name = g.ptr(tdef.0, o + 4).and_then(|p| g.cstr(p)).unwrap_or_default();
             let size = match ty { 10 | 19 | 20 => 4, 11..=14 => 1, 15..=18 | 21 => 2, _ => return None } * width;
-            if name == "TextureCoord0" { uv_at = Some((off, ty)); }
+            if name == "TextureCoord0" || name == "TextureCoordinates0" { uv_at = Some((off, ty)); }
             off += size;
         }
         let (uv_off, uv_ty) = uv_at?;
@@ -1863,6 +1870,7 @@ pub fn run_with_textures(model_fi: u32, tex: Option<[u32; 3]>, skel: Option<u32>
 
 /// Name of the first mesh in a model .gr2 that has one (the same name Noesis uses for the OBJ group).
 pub fn mesh_name(blob: &[u8]) -> Option<String> {
+    let blob = &*expand_gr2(blob);
     let g = Gr2::parse(blob)?;
     let (rs, ro) = g.root;
     let mc = g.u32(rs, ro + 84)?;
@@ -1935,4 +1943,311 @@ pub fn run_batch(ids: &[u32], o: &Options) -> Vec<(u32, Result<Summary, String>)
         results.push((*id, run(*id, o)));
     }
     results
+}
+
+// =====================================================================================================
+// Model details (used by `scene_export` for the per-scene models CSV)
+//
+// Everything here is read straight from the model's .gr2; no Noesis and no textures are needed.
+// The art tool stores the ORIGINAL texture paths (e.g. `I:\dev\eso\...\TRE_SUM_IvyCasta001_d.dds`) in each
+// material's extended data (`diffusePath`, `normalPath`, `specularPath`, ... plus `EnvironmentTexture`,
+// `EffectFile`, ...). The texture records themselves only carry the MNF FileIndex.
+// =====================================================================================================
+
+/// One texture slot of one material.
+#[derive(Debug, Clone, Default)]
+pub struct MapDetail {
+    /// Slot name as stored in the file: `diffuse`, `normal`, `specular`, ...
+    pub usage: String,
+    /// MNF FileIndex of the texture (0 = the slot has no resolvable texture).
+    pub file_index: u32,
+    /// The texture record's own `FromFileName`, when the exporter filled it in (usually empty).
+    pub from_file_name: String,
+    /// Original path of the texture on the artist's machine, from the material's extended data.
+    pub original_path: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MaterialDetail {
+    pub name: String,
+    /// The material's `typeName` property (e.g. `ZosMaterial`).
+    pub type_name: String,
+    /// "opaque", "mask", "blend", or "" when the file has no alpha property.
+    pub alpha: &'static str,
+    pub two_sided: Option<bool>,
+    /// Names of the meshes whose material bindings use this material.
+    pub meshes: Vec<String>,
+    pub maps: Vec<MapDetail>,
+    /// Every other non-empty string property of the material as (property, value): `EnvironmentTexture`,
+    /// `EffectFile`, `detailPath`, `tintmaskPath`, ... Paths already shown in `maps` are left out.
+    pub strings: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelDetails {
+    /// Root `FromFileName` of the .gr2 (the exporter writes the file's FileIndex here).
+    pub from_file_name: String,
+    /// "<tool> <major>.<minor>" from ArtToolInfo / ExporterInfo, when present.
+    pub art_tool: String,
+    pub exporter: String,
+    /// Names of the Granny models and meshes.
+    pub models: Vec<String>,
+    pub meshes: Vec<String>,
+    pub bones: usize,
+    pub vertices: u64,
+    pub triangles: u64,
+    pub bbox: Option<([f32; 3], [f32; 3])>,
+    pub materials: Vec<MaterialDetail>,
+    /// Path-like strings found anywhere in the file that none of the fields above already shows.
+    pub other_paths: Vec<String>,
+}
+
+enum ExtVal {
+    Str(String),
+    Num(Vec<f64>),
+    Other,
+}
+
+/// Reads a Granny "extended data" variant: a list of (member name, value) pairs. `type_off` / `data_off` are the
+/// offsets, inside `owner`, of the pointer to the member type table and of the pointer to the data.
+/// Stops at the first member type whose size is unknown (so nothing after it is misread).
+fn read_ext(g: &Gr2, owner: (u32, u32), type_off: u32, data_off: u32) -> Vec<(String, ExtVal)> {
+    let mut out = Vec::new();
+    let (Some((ts, mut t)), Some((os, oo))) =
+        (g.ptr(owner.0, owner.1 + type_off), g.ptr(owner.0, owner.1 + data_off)) else { return out };
+    let mut pos = 0u32;
+    for _ in 0..512 {
+        let Some(mt) = g.u32(ts, t) else { break };
+        if mt == 0 {
+            break;
+        }
+        let name = g.ptr(ts, t + 4).and_then(|p| g.cstr(p)).unwrap_or_default();
+        let n = g.u32(ts, t + 20).unwrap_or(1).max(1);
+        let word = |i: u32| g.u32(os, oo + pos + 4 * i);
+        let (size, val) = match mt {
+            8 => (8, ExtVal::Str(g.ptr(os, oo + pos).and_then(|p| g.cstr(p)).unwrap_or_default())),
+            10 => (4 * n, ExtVal::Num((0..n).filter_map(|i| word(i).map(|w| f32::from_bits(w) as f64)).collect())),
+            19 => (4 * n, ExtVal::Num((0..n).filter_map(|i| word(i).map(|w| w as i32 as f64)).collect())),
+            20 => (4 * n, ExtVal::Num((0..n).filter_map(|i| word(i).map(|w| w as f64)).collect())),
+            11..=14 => (n, ExtVal::Other),
+            15..=18 | 21 => (2 * n, ExtVal::Other),
+            2 | 22 => (8, ExtVal::Other),
+            3 | 4 => (12, ExtVal::Other),
+            5 => (16, ExtVal::Other),
+            7 => (20, ExtVal::Other),
+            9 => (68, ExtVal::Other),
+            _ => break,
+        };
+        out.push((name, val));
+        pos += size;
+        t += 44;
+    }
+    out
+}
+
+fn ext_str(ext: &[(String, ExtVal)], key: &str) -> String {
+    ext.iter()
+        .find_map(|(n, v)| match v {
+            ExtVal::Str(s) if !s.is_empty() && n.eq_ignore_ascii_case(key) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn ext_num(ext: &[(String, ExtVal)], key: &str) -> Option<f64> {
+    ext.iter().find_map(|(n, v)| match v {
+        ExtVal::Num(x) if n.eq_ignore_ascii_case(key) => x.first().copied(),
+        _ => None,
+    })
+}
+
+fn material_detail(g: &Gr2, m: (u32, u32)) -> Option<MaterialDetail> {
+    let (s, o) = m;
+    let ext = read_ext(g, m, 28, 36);
+    let map_count = g.u32(s, o + 8).unwrap_or(0);
+    // Granny also lists every map's own little material ("Maps #0", ...) in the material table; they have
+    // no maps and no properties, and are not materials of the model.
+    if map_count == 0 && ext.is_empty() {
+        return None;
+    }
+    let name = g.ptr(s, o).and_then(|p| g.cstr(p)).unwrap_or_default();
+
+    let mut maps = Vec::new();
+    if let (true, Some(arr)) = (map_count <= 64, g.ptr(s, o + 12)) {
+        for k in 0..map_count {
+            let mo = arr.1 + 16 * k;
+            let usage = g.ptr(arr.0, mo).and_then(|p| g.cstr(p)).unwrap_or_default();
+            let tex = g.ptr(arr.0, mo + 8).and_then(|sub| g.ptr(sub.0, sub.1 + 20));
+            let (file_index, from_file_name) = match tex {
+                Some(t) => (
+                    g.u32(t.0, t.1 + 92).unwrap_or(0),
+                    g.ptr(t.0, t.1).and_then(|p| g.cstr(p)).unwrap_or_default(),
+                ),
+                None => (0, String::new()),
+            };
+            // The art tool stores the path under `<usage>Path` (diffusePath), or just `<usage>` / `<usage>Texture`.
+            let u = usage.trim();
+            let original_path = if u.is_empty() {
+                String::new()
+            } else {
+                [format!("{}Path", u), u.to_string(), format!("{}Texture", u)]
+                    .iter()
+                    .map(|k| ext_str(&ext, k))
+                    .find(|p| !p.is_empty())
+                    .unwrap_or_default()
+            };
+            maps.push(MapDetail { usage, file_index, from_file_name, original_path });
+        }
+    }
+
+    let type_name = ext_str(&ext, "typeName");
+    let mut strings: Vec<(String, String)> = Vec::new();
+    for (n, v) in &ext {
+        let ExtVal::Str(x) = v else { continue };
+        if x.is_empty() || n.eq_ignore_ascii_case("typeName") {
+            continue;
+        }
+        if maps.iter().any(|mp| mp.original_path.eq_ignore_ascii_case(x)) {
+            continue;
+        }
+        if !strings.iter().any(|(_, sv)| sv.eq_ignore_ascii_case(x)) {
+            strings.push((n.clone(), x.clone()));
+        }
+    }
+    let two_sided = ext_num(&ext, "twoSided").or_else(|| ext_num(&ext, "bTwoSided")).map(|v| v != 0.0);
+    let alpha = match g.ext_alpha(m) {
+        None => "",
+        Some(AlphaMode::None) => "opaque",
+        Some(AlphaMode::Mask) => "mask",
+        Some(AlphaMode::Blend) => "blend",
+    };
+    Some(MaterialDetail { name, type_name, alpha, two_sided, meshes: Vec::new(), maps, strings })
+}
+
+/// Path-like strings (letters, digits, `_ . - \ / : ( ) [ ] @ + , '` and spaces, containing a slash and ending in a
+/// short extension) found anywhere in the raw bytes, distinct, in file order. A heuristic scan: it finds nothing
+/// in compressed sections.
+pub fn path_like_strings(blob: &[u8]) -> Vec<String> {
+    let blob = &*expand_gr2(blob);
+    let ok = |c: u8| c.is_ascii_alphanumeric() || b" _.-\\/:()[]@+,'".contains(&c);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for s in blob.split(|&c| c == 0) {
+        if s.len() < 6 || s.len() > 520 || !s.iter().all(|&c| ok(c)) || !s[0].is_ascii_alphanumeric() {
+            continue;
+        }
+        if !s.iter().any(|&c| c == b'\\' || c == b'/') {
+            continue;
+        }
+        let t = String::from_utf8_lossy(s).into_owned();
+        let ext_ok = t
+            .rsplit_once('.')
+            .map_or(false, |(_, e)| (1..=5).contains(&e.len()) && e.bytes().all(|c| c.is_ascii_alphanumeric()));
+        if ext_ok && seen.insert(t.to_ascii_lowercase()) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Names, texture slots with their original file paths, material strings and basic stats of a model .gr2.
+/// `None` if the file is not a Granny file this reader understands (e.g. compressed sections); use
+/// `path_like_strings` on the raw bytes then.
+pub fn model_details(blob: &[u8]) -> Option<ModelDetails> {
+    let blob = &*expand_gr2(blob);
+    let g = Gr2::parse(blob)?;
+    let (rs, ro) = g.root;
+    let mut d = ModelDetails::default();
+
+    d.from_file_name = g.ptr(rs, ro + 16).and_then(|p| g.cstr(p)).unwrap_or_default();
+    // ArtToolInfo (root+0) and ExporterInfo (root+8): name pointer first, then major and minor revision.
+    let tool = |at: u32| -> String {
+        let Some(p) = g.ptr(rs, ro + at) else { return String::new() };
+        let name = g.ptr(p.0, p.1).and_then(|x| g.cstr(x)).unwrap_or_default();
+        match (name.is_empty(), g.u32(p.0, p.1 + 8), g.u32(p.0, p.1 + 12)) {
+            (false, Some(a), Some(b)) if a < 1000 && b < 1000 => format!("{} {}.{}", name, a, b),
+            _ => name,
+        }
+    };
+    d.art_tool = tool(0);
+    d.exporter = tool(8);
+
+    // Materials, in file order for now.
+    let mut mats: Vec<((u32, u32), MaterialDetail)> = Vec::new();
+    if let (Some(count), Some(arr)) = (g.u32(rs, ro + 36), g.ptr(rs, ro + 40)) {
+        for i in 0..count.min(4096) {
+            let Some(mp) = g.ptr(arr.0, arr.1 + 8 * i) else { continue };
+            if let Some(md) = material_detail(&g, mp) {
+                mats.push((mp, md));
+            }
+        }
+    }
+
+    // Meshes: names, vertex counts, bounds, and which materials each one binds.
+    let mut order: Vec<(u32, u32)> = Vec::new();
+    if let (Some(mc), Some(marr)) = (g.u32(rs, ro + 84), g.ptr(rs, ro + 88)) {
+        for i in 0..mc.min(4096) {
+            let Some(mesh) = g.ptr(marr.0, marr.1 + 8 * i) else { continue };
+            let name = g.ptr(mesh.0, mesh.1).and_then(|p| g.cstr(p)).unwrap_or_default();
+            if let Some(vd) = g.ptr(mesh.0, mesh.1 + 8) {
+                d.vertices += g.u32(vd.0, vd.1 + 8).unwrap_or(0) as u64;
+            }
+            if let Some((mn, mx)) = mesh_bbox(&g, mesh) {
+                d.bbox = Some(match d.bbox {
+                    None => (mn, mx),
+                    Some((a, b)) => (
+                        [a[0].min(mn[0]), a[1].min(mn[1]), a[2].min(mn[2])],
+                        [b[0].max(mx[0]), b[1].max(mx[1]), b[2].max(mx[2])],
+                    ),
+                });
+            }
+            if let (Some(bc), Some(barr)) = (g.u32(mesh.0, mesh.1 + 36), g.ptr(mesh.0, mesh.1 + 40)) {
+                for k in 0..bc.min(256) {
+                    let Some(mp) = g.ptr(barr.0, barr.1 + 8 * k) else { continue };
+                    if !order.contains(&mp) {
+                        order.push(mp);
+                    }
+                    if let Some((_, md)) = mats.iter_mut().find(|(key, _)| *key == mp) {
+                        if !md.meshes.contains(&name) {
+                            md.meshes.push(name.clone());
+                        }
+                    }
+                }
+            }
+            d.meshes.push(name);
+        }
+    }
+    // Same order the exporter uses (first use by a mesh, then the unused ones), so "material N" matches its log.
+    mats.sort_by_key(|(key, _)| order.iter().position(|o| o == key).unwrap_or(usize::MAX));
+    d.materials = mats.into_iter().map(|(_, m)| m).collect();
+
+    if let (Some(n), Some(arr)) = (g.u32(rs, ro + 96), g.ptr(rs, ro + 100)) {
+        for i in 0..n.min(4096) {
+            if let Some(nm) = g.ptr(arr.0, arr.1 + 8 * i).and_then(|m| g.ptr(m.0, m.1)).and_then(|p| g.cstr(p)) {
+                d.models.push(nm);
+            }
+        }
+    }
+    if let (Some(sc), Some(sarr)) = (g.u32(rs, ro + 48), g.ptr(rs, ro + 52)) {
+        for si in 0..sc.min(16) {
+            if let Some(skel) = g.ptr(sarr.0, sarr.1 + 8 * si) {
+                d.bones += g.u32(skel.0, skel.1 + 8).unwrap_or(0).min(1024) as usize;
+            }
+        }
+    }
+    d.triangles = tri_material_groups(blob).map_or(0, |gs| gs.iter().map(|x| x.count as u64).sum());
+
+    // Whatever else looks like a file path and is not already shown.
+    let mut known: HashSet<String> = HashSet::new();
+    known.insert(d.from_file_name.to_ascii_lowercase());
+    for m in &d.materials {
+        known.extend(m.maps.iter().map(|x| x.original_path.to_ascii_lowercase()));
+        known.extend(m.maps.iter().map(|x| x.from_file_name.to_ascii_lowercase()));
+        known.extend(m.strings.iter().map(|(_, v)| v.to_ascii_lowercase()));
+    }
+    d.other_paths = path_like_strings(blob)
+        .into_iter()
+        .filter(|p| !known.contains(&p.to_ascii_lowercase()))
+        .collect();
+    Some(d)
 }

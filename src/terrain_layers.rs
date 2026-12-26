@@ -47,6 +47,7 @@ struct Layer {
 }
 
 struct Block {
+    world: u32,
     bx: u32,
     bz: u32,
     kind: u32,
@@ -59,8 +60,8 @@ fn be32(b: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 
-/// All entries of `world`. Only those are parsed; every other entry is skipped by its size field.
-fn scan(d: &[u8], world: u32) -> Result<Vec<Block>, String> {
+/// All entries whose key passes `keep`. Only those are parsed; every other entry is skipped by its size field.
+fn scan(d: &[u8], keep: impl Fn(u32) -> bool) -> Result<Vec<Block>, String> {
     if d.len() < FILE_HEADER_LEN || d[0..4] != MAGIC {
         return Err("not an EsoFileData table (bad magic).".to_string());
     }
@@ -82,7 +83,7 @@ fn scan(d: &[u8], world: u32) -> Result<Vec<Block>, String> {
         }
         let p = pos + ENTRY_PREFIX_LEN;
         let key = be32(d, p);
-        if key >> 17 == world {
+        if keep(key) {
             let mut layers = Vec::new();
             let nlayers = d[p + 49] as usize;   // was: be32(d, p + 49)
             let mut q = p + PAYLOAD_MIN;        // now p + 50
@@ -99,6 +100,7 @@ fn scan(d: &[u8], world: u32) -> Result<Vec<Block>, String> {
                 q = s + strlen;
             }
             out.push(Block {
+                world: key >> 17,
                 bx: (key >> 11) & 0x3F,
                 bz: (key >> 5) & 0x3F,
                 kind: key & 0x1F,
@@ -239,10 +241,27 @@ fn write_split(kind: u32, masks: &IdMasks, (tw, th): (usize, usize), (cw, ch): (
     Ok(())
 }
 
+/// world id -> (layer id -> mask pixels) for one layer kind, over every world in the table.
+pub fn layer_areas(data: &[u8], kind: u32) -> Result<BTreeMap<u32, BTreeMap<u32, u64>>, String> {
+    let mut out: BTreeMap<u32, BTreeMap<u32, u64>> = BTreeMap::new();
+    for b in scan(data, |key| key & 0x1F == kind)? {
+        for l in &b.layers {
+            let mask = decode_mask(data, l)?;
+            let n: u64 = (0..b.w * b.h)
+                .filter(|&i| mask.get(i / 8).map_or(false, |v| (v >> (i % 8)) & 1 == 1))
+                .count() as u64;
+            if n > 0 {
+                *out.entry(b.world).or_default().entry(l.id).or_insert(0) += n;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Write `k<kind>_ids.png` (pixel colour = layer id) and `k<kind>_legend.csv` (layer_id, colour, pixels, name)
 /// for every kind of `world` into `out_dir`. `lang` is en.lang; it names the kind-2 (zone map) ids.
 pub fn run(data: &[u8], lang: Option<&crate::archive::LangTable>, world: u32, out_dir: &Path, split: &Split, surface: &SurfaceMap) -> Result<(), String> {
-    let blocks = scan(data, world)?;
+    let blocks = scan(data, |key| key >> 17 == world)?;
     if blocks.is_empty() {
         return Err(format!("no terrain layer entries for world 0x{:x} ({}).", world, world));
     }
@@ -399,7 +418,7 @@ pub fn greedy_rects(grid: &[u8], w: usize, h: usize) -> Vec<[usize; 4]> {
 /// Layer ids missing from the surface table (and id 0) are skipped. The masks of one id are merged across blocks
 /// first, so a lake that crosses block borders comes out as one body without seams.
 pub fn water_bodies(data: &[u8], world: u32, surface: &SurfaceMap) -> Result<Vec<WaterBody>, String> {
-    let blocks = scan(data, world)?;
+    let blocks = scan(data, |key| key >> 17 == world)?;
     let bs: Vec<&Block> = blocks.iter().filter(|b| b.kind == SURFACE_KIND).collect();
     if bs.is_empty() {
         return Ok(Vec::new());

@@ -9,6 +9,7 @@ pub const PLACEMENT_TYPE: u32 = 0x02;
 /// Second per-world placement file (same record layout as PLACEMENT_TYPE). It references models the primary
 /// placement file does not, so the world model LUT reads both.
 pub const PLACEMENT_TYPE_SECONDARY: u32 = 0x01;
+// placement type 0x0 is a dds grid image of foliage textures which are placed as billboards on the ground
 pub const CELL_PLACEMENT_TYPE: u32 = 0x15;
 
 #[derive(Debug, Clone, Copy)]
