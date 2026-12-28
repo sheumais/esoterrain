@@ -1,4 +1,5 @@
 mod archive;
+mod scene_clutter;
 mod out;
 mod landfile;
 mod lodmesh;
@@ -61,6 +62,7 @@ struct Args {
     mnf: String,
     dry_run: bool,
     channels: Option<Vec<usize>>,
+    scene_clutter: bool,
     placement_only: bool,
     lod_only: bool,
     lod_no_skirts: bool,
@@ -350,6 +352,7 @@ fn parse_args() -> Args {
     let mut mnf = RAW_MNF.to_string();
     let mut dry_run = false;
     let mut channels: Option<Vec<usize>> = None;
+    let mut with_clutter = false;
     let mut placement_only = false;
     let mut lod_only = false;
     let mut lod_no_skirts = false;
@@ -424,6 +427,7 @@ fn parse_args() -> Args {
             }
             "--dry-run" => dry_run = true,
             "--no-auto-variants" => no_auto_variants = true,
+            "--scene-clutter" => with_clutter = true,
             "--placement-only" => placement_only = true,
             "--lod-only" => lod_only = true,
             "--lod-no-skirts" => lod_no_skirts = true,
@@ -642,6 +646,7 @@ fn parse_args() -> Args {
         mnf,
         dry_run,
         channels,
+        scene_clutter: with_clutter,
         placement_only,
         lod_only,
         lod_no_skirts,
@@ -1559,6 +1564,29 @@ fn main() {
         } else {
             Vec::new()
         };
+        // clutter needs the water heights to leave out submerged plants, even when no water planes are wanted
+        let clutter = if args.scene_clutter && !args.scene_grid && !args.dry_run {
+            let Some(w) = args.scene_world.or_else(|| scene_export::world_of(&args.scene)) else {
+                eprintln!("--scene-clutter needs the world id: pass --scene-world 0x8a (no world_0x.. folder in the --scene path).");
+                std::process::exit(1);
+            };
+            let loaded;
+            let surfaces: &[terrain_layers::WaterBody] = if args.scene_water {
+                &water
+            } else {
+                loaded = scene_water(&archive, w).unwrap_or_else(|e| {
+                    eprintln!("Warning: {} Underwater clutter will not be removed.", e);
+                    Vec::new()
+                });
+                &loaded
+            };
+            match scene_clutter::load(&archive, w, surfaces) {
+                Ok(c) => Some(c),
+                Err(e) => { eprintln!("{}", e); std::process::exit(1); }
+            }
+        } else {
+            None
+        };
         let sa = scene_export::SceneArgs {
             inputs: &args.scene,
             cell_size: args.cell_size,
@@ -1568,6 +1596,7 @@ fn main() {
             alliance: args.alliance.as_deref(),
             grid: args.scene_grid,
             water: &water,
+            clutter: clutter.as_ref(),
         };
         match scene_export::run(&sa, &opts) {
             Ok(p) => {

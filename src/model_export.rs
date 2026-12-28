@@ -868,13 +868,14 @@ fn report_duplicate_material_names(mats: &[MatDef]) {
     }
 }
 
-pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>)> {
+pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>, Option<Vec<[f32; 2]>>)> {
     let blob = &*expand_gr2(blob);
     let g = Gr2::parse(blob)?;
     let (rs, ro) = g.root;
     let mc = g.u32(rs, ro + 84)?;
     let marr = g.ptr(rs, ro + 88)?;
     let (mut uvs, mut tris) = (Vec::new(), Vec::new());
+    let (mut uvs1, mut any_uv1) = (Vec::new(), false);
     for i in 0..mc.min(4096) {
         let Some(mesh) = g.ptr(marr.0, marr.1 + 8 * i) else { continue };
         let vd = g.ptr(mesh.0, mesh.1 + 8)?;
@@ -882,7 +883,7 @@ pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>)> {
         let tdef = g.ptr(vd.0, vd.1)?;
         let verts = g.ptr(vd.0, vd.1 + 12)?;
 
-        let (mut off, mut uv_at) = (0u32, None);
+        let (mut off, mut uv_at, mut uv1_at) = (0u32, None, None);
         for k in 0..32 {
             let o = tdef.1 + 44 * k;
             let ty = g.u32(tdef.0, o)?;
@@ -891,6 +892,7 @@ pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>)> {
             let name = g.ptr(tdef.0, o + 4).and_then(|p| g.cstr(p)).unwrap_or_default();
             let size = match ty { 10 | 19 | 20 => 4, 11..=14 => 1, 15..=18 | 21 => 2, _ => return None } * width;
             if name == "TextureCoord0" || name == "TextureCoordinates0" { uv_at = Some((off, ty)); }
+            if name == "TextureCoord1" || name == "TextureCoordinates1" { uv1_at = Some((off, ty)); }
             off += size;
         }
         let (uv_off, uv_ty) = uv_at?;
@@ -911,6 +913,22 @@ pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>)> {
                 _ => return None,
             };
             uvs.push([u, 1.0 - v]);
+            // A mesh without a second set just gets zeros, so both lists stay the same length.
+            let second = uv1_at.and_then(|(off1, ty1)| {
+                let o = verts.1 + n * stride + off1;
+                match ty1 {
+                    10 => g.at(verts.0, o, 8).map(|b| (
+                        f32::from_le_bytes(b[0..4].try_into().unwrap()),
+                        f32::from_le_bytes(b[4..8].try_into().unwrap()))),
+                    15 | 21 => g.at(verts.0, o, 4).map(|b| (
+                        i16::from_le_bytes([b[0], b[1]]) as f32 / 1024.0,
+                        i16::from_le_bytes([b[2], b[3]]) as f32 / 1024.0)),
+                    _ => None,
+                }
+            });
+            any_uv1 |= second.is_some();
+            let (u1, v1) = second.unwrap_or((0.0, 0.0));
+            uvs1.push([u1, 1.0 - v1]);
         }
 
         let topo = g.ptr(mesh.0, mesh.1 + 28)?;
@@ -927,10 +945,11 @@ pub fn mesh_uvs(blob: &[u8]) -> Option<(Vec<[f32; 2]>, Vec<[u32; 3]>)> {
         }
         tris.extend(flat.chunks_exact(3).map(|t| [base + t[0], base + t[1], base + t[2]]));
     }
-    if uvs.is_empty() || tris.is_empty() { None } else { Some((uvs, tris)) }
+    if uvs.is_empty() || tris.is_empty() { None } else { Some((uvs, tris, any_uv1.then_some(uvs1))) }
 }
 
-fn patch_obj_uvs(text: &str, uv: &[[f32; 2]], gtris: &[[u32; 3]]) -> Option<String> {
+/// Returns the patched OBJ and, for each OBJ vertex, the .gr2 vertex it came from.
+fn patch_obj_uvs(text: &str, uv: &[[f32; 2]], gtris: &[[u32; 3]]) -> Option<(String, HashMap<usize, u32>)> {
     let vi = |tok: &str| -> Option<usize> { tok.split('/').next()?.parse::<usize>().ok()?.checked_sub(1) };
     let mut otris: Vec<[usize; 3]> = Vec::new();
     for l in text.lines().filter(|l| l.starts_with("f ")) {
@@ -977,7 +996,7 @@ fn patch_obj_uvs(text: &str, uv: &[[f32; 2]], gtris: &[[u32; 3]]) -> Option<Stri
         out.push_str(line);
         out.push('\n');
     }
-    Some(out)
+    Some((out, map))
 }
 
 
@@ -1036,6 +1055,13 @@ fn placeholder_materials(blob: &[u8]) -> Vec<MatDef> {
 struct MatPng {
     name: String,
     png: [Option<String>; 3],
+    /// Extra layers .mtl can't express, written as comments for the Blender scene scripts.
+    detail: Option<String>,
+    diffuse2: Option<String>,
+    /// A `detail` map that is a grime mask, not a normal map. Kept for reference; nothing shades with it.
+    grime_mask: Option<String>,
+    /// Set for water materials: the foam texture, or "-" for none.
+    water: Option<String>,
     alpha: AlphaMode,
     key: (u32, u32),
 }
@@ -1073,6 +1099,99 @@ fn texture_out_name(mat_i: usize, tex_i: usize, role: Option<usize>) -> String {
     match (mat_i, role) {
         (0, Some(r)) => format!("{}.{}", SLOT_ROLES[r], ext),
         _ => format!("extra{}_{}.{}", mat_i, tex_i, ext),
+    }
+}
+
+/// ESO packs normal maps with X in alpha and Y in green; red holds a constant (0 or 255). Blue is not tested:
+/// some maps keep unrelated data there. An ordinary RGB normal map has red around 128.
+fn is_packed_normal(img: &image::RgbaImage) -> bool {
+    img.pixels().all(|p| p[0] <= 32) || img.pixels().all(|p| p[0] >= 223)
+}
+
+/// Some `detail` maps are grime masks (`..._M`): RGB is white and the mask is in alpha. White red also passes
+/// `is_packed_normal`, but a real packed normal map keeps Y, which varies around 128, in green.
+fn is_grime_mask(img: &image::RgbaImage) -> bool {
+    img.pixels().all(|p| p[0] >= 223 && p[1] >= 223 && p[2] >= 223)
+}
+
+/// Writes a grime mask's alpha as the greyscale `<index>_mask.png` and returns its name.
+fn mask_png(img: &image::RgbaImage, index: impl std::fmt::Display, out_dir: &Path) -> image::ImageResult<String> {
+    let name = format!("{}_mask.png", index);
+    image::GrayImage::from_fn(img.width(), img.height(), |x, y| image::Luma([img.get_pixel(x, y)[3]]))
+        .save(out_dir.join(&name))?;
+    Ok(name)
+}
+
+/// Keys of the see-through animated water materials: `materialType` 1, a scrolling layer and
+/// `bAlphaTransparency`. Water without that flag is left as exported. Their "normal" texture is
+/// packed differently: X in alpha, Y in green and a foam pattern in red.
+fn water_materials(blob: &[u8]) -> HashSet<(u32, u32)> {
+    let blob = &*expand_gr2(blob);
+    let mut out = HashSet::new();
+    let Some(g) = Gr2::parse(blob) else { return out };
+    let (rs, ro) = g.root;
+    let (Some(count), Some(arr)) = (g.u32(rs, ro + 36), g.ptr(rs, ro + 40)) else { return out };
+    for i in 0..count.min(4096) {
+        let Some(mp) = g.ptr(arr.0, arr.1 + 8 * i) else { continue };
+        let ext = read_ext(&g, mp, 28, 36);
+        let scrolls = ["AnimateU_Layer1", "AnimateV_Layer1", "AnimateU_Layer2", "AnimateV_Layer2"]
+            .iter()
+            .any(|k| ext_num(&ext, k).map_or(false, |v| v != 0.0));
+        let see_through = ext_num(&ext, "bAlphaTransparency").map_or(false, |v| v != 0.0);
+        if scrolls && see_through && ext_num(&ext, "materialType") == Some(1.0) {
+            out.insert(mp);
+        }
+    }
+    out
+}
+
+/// Splits a water "normal" texture into `<index>_normal.png` and, if red holds a pattern, `<index>_foam.png`.
+/// Returns (normal file, foam file or "-").
+fn water_pngs(img: &image::RgbaImage, index: impl std::fmt::Display, out_dir: &Path)
+              -> image::ImageResult<(String, String)> {
+    let normal = format!("{}_normal.png", index);
+    unpack_normal(img).save(out_dir.join(&normal))?;
+    let (lo, hi) = img.pixels().fold((255u8, 0u8), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
+    let mut foam = "-".to_string();
+    if hi.saturating_sub(lo) > 32 {
+        foam = format!("{}_foam.png", index);
+        image::GrayImage::from_fn(img.width(), img.height(), |x, y| image::Luma([img.get_pixel(x, y)[0]]))
+            .save(out_dir.join(&foam))?;
+    }
+    Ok((normal, foam))
+}
+
+/// Rebuilds a packed normal map as an ordinary RGB one. Green is flipped: the game's maps are DirectX style,
+/// Blender and other .mtl readers expect OpenGL style.
+fn unpack_normal(img: &image::RgbaImage) -> image::RgbImage {
+    image::RgbImage::from_fn(img.width(), img.height(), |px, py| {
+        let p = img.get_pixel(px, py);
+        let x = p[3] as f32 / 127.5 - 1.0;
+        let y = 1.0 - p[1] as f32 / 127.5;
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        image::Rgb([x, y, z].map(|v| ((v + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8))
+    })
+}
+
+/// The .mtl needs a different image than the plain `<index>.png` in two cases; this writes it and returns its name.
+/// * diffuse of an opaque material: the alpha channel holds unrelated data, so `<index>_opaque.png` drops it
+/// * packed normal map: `<index>_normal.png`
+/// The plain PNG is left as it is (other materials may use its alpha, other stages look for that name).
+fn linked_png(img: &image::DynamicImage, role: usize, alpha: AlphaMode, index: impl std::fmt::Display,
+              out_dir: &Path) -> image::ImageResult<Option<String>> {
+    let rgba = img.to_rgba8();
+    match role {
+        0 if alpha == AlphaMode::None && rgba.pixels().any(|p| p[3] != 255) => {
+            let name = format!("{}_opaque.png", index);
+            img.to_rgb8().save(out_dir.join(&name))?;
+            Ok(Some(name))
+        }
+        1 if is_packed_normal(&rgba) => {
+            let name = format!("{}_normal.png", index);
+            unpack_normal(&rgba).save(out_dir.join(&name))?;
+            Ok(Some(name))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1114,7 +1233,8 @@ fn ps_quote(s: &str) -> String {
 
 
 
-type UvData = (Vec<[f32; 2]>, Vec<[u32; 3]>);
+/// UV0, triangles and (if every mesh has one) UV1.
+type UvData = (Vec<[f32; 2]>, Vec<[u32; 3]>, Option<Vec<[f32; 2]>>);
 
 struct ObjFace {
     group: String,
@@ -1393,7 +1513,8 @@ fn finish_obj(src: &Path, out_dir: &Path, stem: &str, model_mats: &[MatPng],
         a
     });
 
-    if let Some((uv, gt)) = uvs {
+    let mut obj_uv1: HashMap<usize, [f32; 2]> = HashMap::new();
+    if let Some((uv, gt, uv1)) = uvs {
         // Triangles in OBJ order, so UV matching works even though Noesis reorders the meshes.
         let ordered: Option<Vec<[u32; 3]>> = match &align {
             Some(Align { tri_perm: Some(p), .. }) => Some(
@@ -1403,7 +1524,13 @@ fn finish_obj(src: &Path, out_dir: &Path, stem: &str, model_mats: &[MatPng],
             None => Some(gt.clone()),
         };
         match ordered.and_then(|o| patch_obj_uvs(&text, uv, &o)) {
-            Some(t) => { println!("  UVs rewritten from the .gr2"); text = t; }
+            Some((t, map)) => {
+                println!("  UVs rewritten from the .gr2");
+                text = t;
+                if let Some(second) = uv1 {
+                    obj_uv1 = map.iter().filter_map(|(v, g)| second.get(*g as usize).map(|u| (*v, *u))).collect();
+                }
+            }
             None => eprintln!("  Warning: could not match the OBJ to the .gr2 triangles; keeping Noesis' UVs."),
         }
     }
@@ -1502,6 +1629,22 @@ fn finish_obj(src: &Path, out_dir: &Path, stem: &str, model_mats: &[MatPng],
         }
         fs::write(out_dir.join(format!("{}.obj", name)), out)?;
 
+        // OBJ holds one UV set, so the second goes beside it: "x y z u v u1 v1" per vertex.
+        let side = out_dir.join(format!("{}.uv2", name));
+        let mut uv2 = String::new();
+        for i in &vo {
+            if let (Some(p), Some(a), Some(b)) = (obj.v.get(*i), obj.vt.get(*i), obj_uv1.get(i)) {
+                let p: Vec<&str> = p.split_whitespace().take(3).collect();
+                let a: Vec<&str> = a.split_whitespace().take(2).collect();
+                uv2.push_str(&format!("{} {} {:.6} {:.6}\n", p.join(" "), a.join(" "), b[0], b[1]));
+            }
+        }
+        if uv2.is_empty() {
+            let _ = fs::remove_file(&side);
+        } else {
+            fs::write(&side, uv2)?;
+        }
+
         // Pair every usemtl name with one of the model's materials: exact (.gr2 key) first, then by name, then by order.
         let mut assigned: Vec<Option<usize>> = vec![None; mats.len()];
         let mut used = vec![false; model_mats.len()];
@@ -1568,6 +1711,10 @@ fn finish_obj(src: &Path, out_dir: &Path, stem: &str, model_mats: &[MatPng],
             }
             if let Some(p) = tex(1) { mtl.push_str(&format!("map_Bump {}\nbump {}\n", p, p)); }
             if let Some(p) = tex(2) { mtl.push_str(&format!("map_Ks {}\n", p)); }
+            if let Some(p) = slot.and_then(|s| s.detail.as_deref()) { mtl.push_str(&format!("# detail_map {}\n", p)); }
+            if let Some(p) = slot.and_then(|s| s.diffuse2.as_deref()) { mtl.push_str(&format!("# diffuse2_map {}\n", p)); }
+            if let Some(p) = slot.and_then(|s| s.grime_mask.as_deref()) { mtl.push_str(&format!("# grime_mask {}\n", p)); }
+            if let Some(p) = slot.and_then(|s| s.water.as_deref()) { mtl.push_str(&format!("# water {}\n", p)); }
             mtl.push('\n');
         }
         fs::write(out_dir.join(&mtl_file), mtl)?;
@@ -1736,9 +1883,10 @@ pub fn run_with_textures(model_fi: u32, tex: Option<[u32; 3]>, skel: Option<u32>
     // PNG name per material, per role (diffuse/normal/specular), used by the .mtl.
     let mut mat_png: Vec<MatPng> = mats
         .iter()
-        .map(|m| MatPng { name: m.name.clone(), png: [None, None, None], alpha: m.alpha, key: m.key })
+        .map(|m| MatPng { name: m.name.clone(), png: [None, None, None], detail: None, diffuse2: None, grime_mask: None, water: None, alpha: m.alpha, key: m.key })
         .collect();
 
+    let water = water_materials(blob);
     let (mut ok, mut missing) = (0usize, 0usize);
     let slots: Vec<(usize, usize, String, u32)> = mats
         .iter()
@@ -1771,9 +1919,40 @@ pub fn run_with_textures(model_fi: u32, tex: Option<[u32; 3]>, skel: Option<u32>
                 match image::load_from_memory(&data) {
                     Ok(img) => match img.save(out_dir.join(&png_name)) {
                         Ok(()) => {
+                            let extra = usage.trim().to_ascii_lowercase();
+                            if extra == "detail" && is_grime_mask(&img.to_rgba8()) {
+                                match mask_png(&img.to_rgba8(), row.index, &out_dir) {
+                                    Ok(file) => mat_png[mat_i].grime_mask = Some(file),
+                                    Err(e) => eprintln!("  Warning: could not convert {}: {}", png_name, e),
+                                }
+                            } else if extra == "detail" || extra == "diffuse2" {
+                                // here detail is a normal map, diffuse2 a colour map whose alpha is not opacity
+                                let (r, a) = if extra == "detail" { (1, mats[mat_i].alpha) } else { (0, AlphaMode::None) };
+                                let linked = linked_png(&img, r, a, row.index, &out_dir).unwrap_or_else(|e| {
+                                    eprintln!("  Warning: could not convert {}: {}", png_name, e);
+                                    None
+                                });
+                                let file = Some(linked.unwrap_or_else(|| png_name.clone()));
+                                if extra == "detail" { mat_png[mat_i].detail = file; } else { mat_png[mat_i].diffuse2 = file; }
+                            }
+                            if role == Some(1) && water.contains(&mats[mat_i].key) && mat_png[mat_i].png[1].is_none() {
+                                match water_pngs(&img.to_rgba8(), row.index, &out_dir) {
+                                    Ok((normal, foam)) => {
+                                        mat_png[mat_i].png[1] = Some(normal);
+                                        mat_png[mat_i].water = Some(foam);
+                                        mat_png[mat_i].alpha = AlphaMode::Blend; // see-through, not a cutout
+                                    }
+                                    Err(e) => eprintln!("  Warning: could not split water texture {}: {}", png_name, e),
+                                }
+                            }
                             if let Some(r) = role {
                                 if mat_png[mat_i].png[r].is_none() {
-                                    mat_png[mat_i].png[r] = Some(png_name.clone());
+                                    let linked = linked_png(&img, r, mats[mat_i].alpha, row.index, &out_dir)
+                                        .unwrap_or_else(|e| {
+                                            eprintln!("  Warning: could not convert {} for the .mtl: {}", png_name, e);
+                                            None
+                                        });
+                                    mat_png[mat_i].png[r] = Some(linked.unwrap_or_else(|| png_name.clone()));
                                 }
                             }
                         }

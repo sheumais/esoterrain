@@ -2326,7 +2326,7 @@ pub fn run(a: &RunArgs, o: &model_export::Options) -> Result<(), String> {
                 .filter(|_| !r.cln)
                 .filter(|(usage, _)| usage.eq_ignore_ascii_case("diffuse"))
                 .filter_map(|(_, f)| o.manifest.get(f).and_then(|v| v.first()))
-                .map(|row| format!("{}.png", row.index))
+                .flat_map(|row| [format!("{}.png", row.index), format!("{}_opaque.png", row.index)])
                 .collect();
             (r.id, pngs)
         })
