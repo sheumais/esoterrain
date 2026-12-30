@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use crate::model_export::{self, ModelDetails, Options};
 use crate::scene_clutter::Clutter;
 use crate::terrain_layers::WaterBody;
+use crate::zone_lights::{self, Light, Source};
 
 #[derive(Debug, Clone)]
 struct Inst {
@@ -98,6 +99,44 @@ fn load_instances(files: &[PathBuf], cell_size: f64) -> (Vec<Inst>, usize, usize
         used += 1;
     }
     (all, used, skipped)
+}
+
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// Placed lights from the `extra_section` of the same JSON files, in world space.
+fn load_lights(files: &[PathBuf], cell_size: f64) -> Vec<Light> {
+    let mut all = Vec::new();
+    for f in files {
+        let parsed = fs::read_to_string(f).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let Some(v) = parsed else { continue };
+        if v.get("instances").is_none() {
+            continue;
+        }
+        let source = match parse_cell_name(f) {
+            Some((x, z)) => Source::Cell(x as u32, z as u32),
+            None => Source::World,
+        };
+        let Some(hex) = v.pointer("/extra_section/hex").and_then(|h| h.as_str()) else {
+            eprintln!("  No light data in {} (re-export it to get its lights).", f.display());
+            continue;
+        };
+        let block = hex_bytes(hex).ok_or_else(|| "bad hex".to_string());
+        match block.and_then(|b| zone_lights::parse_block(&b, source).and_then(|(l, len)| {
+            if len == b.len() { Ok(l) } else { Err(format!("{} unread byte(s)", b.len() - len)) }
+        })) {
+            Ok(mut l) => {
+                zone_lights::to_world(&mut l, cell_size);
+                all.append(&mut l);
+            }
+            Err(e) => eprintln!("  Lights not read from {}: {}", f.display(), e),
+        }
+    }
+    all
 }
 
 fn default_name(inputs: &[String]) -> String {
@@ -491,6 +530,15 @@ pub fn run(a: &SceneArgs, mo: &Options) -> Result<PathBuf, String> {
             println!("{} water/lava body(ies), {} rectangle(s), written to the scene.", a.water.len(), rects);
             side["water"] = water_json(a.water);
         }
+        let lights = load_lights(&files, a.cell_size);
+        if !lights.is_empty() {
+            println!("{} light(s) written to the scene.", lights.len());
+            // x, y, z, r, g, b, value_76, effective radius, value_84
+            side["lights"] = Value::Array(lights.iter().map(|l| json!([
+                l.pos[0], l.pos[1], l.pos[2], l.rgb[0], l.rgb[1], l.rgb[2],
+                l.value_76, l.radius * l.radius_scale, l.value_84,
+            ])).collect());
+        }
         if let Some(c) = a.clutter {
             let atlas_name = format!("{}_foliage.dds", base_name);
             fs::write(a.scenes_dir.join(&atlas_name), &c.atlas).map_err(|e| format!("Failed to write foliage atlas: {}", e))?;
@@ -545,6 +593,9 @@ SHOW_CLUTTER = True      # ground foliage (only present when exported with --sce
 CLUTTER_SIZE = 1.2       # width and height of one plant card, in game units (a guess)
 CLUTTER_FLIP_V = False   # set if the plants come out upside down
 CLUTTER_FACE_CAMERA = True   # single cards that turn and tilt to face the scene camera; False = two crossed cards
+SHOW_LIGHTS = True       # point lights from the placement files
+LIGHT_POWER = 1.0        # overall brightness; watts = LIGHT_POWER * value_76 * radius^2 (value_76 as intensity is a guess)
+LIGHT_SHADOWS = False    # shadows from these lights (slow, and EEVEE can run out of shadow memory)
 LIMIT = 0                # >0: only place the first N instances
 LIBRARY_GRID = True      # lay the library models out in a grid so you can inspect them; instances still line up
 GAP = 0.25               # grid: space around a model, as a fraction of its own size
@@ -914,7 +965,7 @@ def paint_overlays(objs):
         o.data.update()
 
 
-AMBIENT = 0.5          # every surface glows this much in its own colour, so nothing is black (0 = off)
+AMBIENT = 0.2          # every surface glows this much in its own colour, so nothing is black (0 = off)
 FOAM_COLOUR = (0.75, 0.82, 0.85, 1)
 FOAM_STRENGTH = 0.8
 
@@ -1354,6 +1405,29 @@ def clutter_nodes(name, card, camera):
     return tree
 
 
+def build_lights():
+    """One point light per game light in '<scene>_lights'. The radius becomes the cutoff distance (EEVEE only)."""
+    lights = data.get('lights') or []
+    if not lights or not SHOW_LIGHTS:
+        return
+    col = bpy.data.collections.new('%s_lights' % SCENE_NAME)
+    bpy.context.scene.collection.children.link(col)
+    for n, (x, y, z, r, g, b, intensity, radius, falloff) in enumerate(lights):
+        name = '%s_light_%d' % (SCENE_NAME, n)
+        light = bpy.data.lights.new(name, 'POINT')
+        light.color = (r, g, b)
+        radius *= UNIT_SCALE
+        light.energy = LIGHT_POWER * intensity * radius * radius
+        light.use_custom_distance = True
+        light.cutoff_distance = radius
+        light.use_shadow = LIGHT_SHADOWS
+        ob = bpy.data.objects.new(name, light)
+        ob.location = (C @ Vector((x, y, z))) * UNIT_SCALE
+        ob['value_76'], ob['radius'], ob['value_84'] = intensity, radius, falloff
+        col.objects.link(ob)
+    print('Added %d light(s) in %s_lights.' % (len(lights), SCENE_NAME))
+
+
 def build_clutter():
     """One point cloud per atlas tile in '<scene>_clutter'; Geometry Nodes instances the plant card on every point."""
     c = data.get('clutter')
@@ -1412,6 +1486,7 @@ if debug_root is not None:
 
 build_water()
 build_clutter()
+build_lights()
 print('Placed %d instance(s) of %d model(s); %d placement(s) have several versions (one visible, the rest hidden in place).' % (count, len(lib), with_choice))
 add_ambient()   # last: covers terrain, sea and clutter too
 "#;
@@ -1791,7 +1866,7 @@ def paint_overlays(objs):
         o.data.update()
 
 
-AMBIENT = 0.5          # every surface glows this much in its own colour, so nothing is black (0 = off)
+AMBIENT = 0.2          # every surface glows this much in its own colour, so nothing is black (0 = off)
 FOAM_COLOUR = (0.75, 0.82, 0.85, 1)
 FOAM_STRENGTH = 0.8
 

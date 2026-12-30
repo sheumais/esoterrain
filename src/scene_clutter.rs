@@ -77,7 +77,7 @@ fn ground_height(ground: &[f32; 16], u: f64, v: f64) -> f64 {
     near * (1.0 - fv) + far * fv
 }
 
-fn atlas(archive: &Archive, world: u32) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn atlas(archive: &Archive, world: u32) -> Result<(Vec<u8>, u32, u32), String> {
     let entry = archive
         .entries()
         .iter()

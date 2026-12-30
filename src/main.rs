@@ -9,6 +9,7 @@ mod colourmap;
 mod placement;
 mod worldlut;
 mod room_lut;
+mod light_lut;
 mod audio;
 mod audio_index;
 mod model;
@@ -20,10 +21,13 @@ mod model_export;
 mod scene_export;
 mod keep_export;
 mod world_models;
+mod zone_lights;
 mod terrain_textures;
 mod model_summary;
 mod terrain_layers;
 mod terrain_blend;
+mod terrain_legend;
+mod shader_export;
 mod find_ids;
 mod mnf_diff;
 mod invisible_walls;
@@ -35,6 +39,7 @@ mod oodle1;
 mod source_tree;
 mod sky;
 mod weather_sets;
+mod unused_models;
 
 use landfile::{fixed_channel_range, save_rgb_from_channels, LandFile, RawBigImage, RawTile};
 use archive::Archive;
@@ -53,6 +58,7 @@ const LUT_DIR: &str = out::LUT_DIR; // all *_lut.csv files; per-world model LUTs
 const DEFAULT_OODLE: &str = "./tool";
 //const RAW_MNF: &str = "C:/Program Files (x86)/Steam/steamapps/common/Zenimax Online/The Elder Scrolls Online/depot/eso.mnf";
 const RAW_MNF: &str = "D:/Steam/steamapps/common/Zenimax Online/The Elder Scrolls Online PTS/depot/eso.mnf";
+const GAME_MNF: &str = "D:/Steam/steamapps/common/Zenimax Online/The Elder Scrolls Online PTS/game/client/game.mnf";
 const NOESIS: &str = "./tool/Noesis64.exe";
 const MAX_SANE_GRID_SPAN: u32 = 128;
 
@@ -69,6 +75,7 @@ struct Args {
     list_worlds: bool,
     world_lut: bool,
     room_lut: bool,
+    light_lut: bool,
     model_list: bool,
     creature_list: bool,
     item_list: bool,
@@ -93,6 +100,7 @@ struct Args {
     audio_list: bool,
     sky_lut: bool,
     sky_export: bool,
+    shader_export: bool,
     audio_index: bool,
     alliance: Option<String>,
     no_auto_variants: bool,
@@ -117,6 +125,7 @@ struct Args {
     source_tree: bool,
     source_filter: Option<String>,
     export_psb2: bool,
+    unused_models: bool,
 }
 
 fn parse_int_arg(s: &str) -> u32 {
@@ -282,7 +291,7 @@ Options:\n  \
 --item-model <id>    Export an item's model(s) + diffuse/normal/specular textures + .obj/.mtl into export/models/.\n                       <id> is a template_id (first column) of luts/items_lut.csv; every part of the item is exported\n                       (plus a part's second model, if it has one). Repeat the flag or use commas for several.\n                       Run --item-lut first. Files are extracted one by one, never as whole archives.\n  \
 --rig-format <ext>   With --creature: format of the skinned (mesh + skeleton + weights) export written by Noesis,\n                       by extension (default fbx; others to try: glb, dae, smd)\n  \
 --noesis <path>      Path to Noesis64.exe (default: {})\n  \
---scene <paths>      Export every model used by placement JSON file(s) or folder(s) (comma-separated or repeated;\n                       world placement.json and cell_x#_z#.json both work), then write a Blender script that\n                       places them as collection-instance references into export/scenes/\n  \
+--scene <paths>      Export every model used by placement JSON file(s) or folder(s) (comma-separated or repeated;\n                       world placement.json and cell_x#_z#.json both work), then write a Blender script that\n                       places them as collection-instance references into export/scenes/\n                       Placed lights in those files become Blender point lights (SHOW_LIGHTS / LIGHT_POWER in the script)\n  \
 --cell-size <n>      World units per cell for cell_x#_z# files and the LOD meshes (default 250; 0 = don't offset)\n  \
 --scene-name <name>  Output name for the scene .py/.json (default: derived from the world_0x.. folder)\n  \
 --scene-script-only  With --scene: don't export models, only (re)write the scene files from existing OBJs\n  \
@@ -299,12 +308,14 @@ Options:\n  \
 --list-worlds        List every world found in the manifest with terrain cell data, and its grid size (no export/world arg needed)\n \
 --world-lut          Export the world table and write luts/worlds_lut.csv\n \
 --room-lut           Export the room table (0x5c) and write luts/room_lut.csv\n \
+--light-lut          Follow the light chain (0x42 -> 0x1b -> 0x6d -> 0x67) for every fixture and write luts/fixture_lights.csv, with\n                       furniture_id/name/model_id from the model list (0x145) where it has them (also part of --all-luts)\n \
 --model-lut          Export the models table and write luts/models_lut.csv\n \
 --creature-lut       Export the creatures table, creature models and creature textures table and write luts/creatures_lut.csv\n \
 --keep-lut           Export the keeps table (0x5a) and write luts/keeps_lut.csv\n \
 --audio-lut          Export the audio name table (manifest ids 0x00000003 + 0x20000008) and write luts/audio.csv, plus the FxSoundDef (0x1e), PSBToAudioMappingDef (0x55)\n                       and GlobalAudioDef (0x86) tables with their hashes resolved to names: luts/audio_fx_sound.csv, audio_psb_mapping.csv, audio_global.csv\n \
 --sky-lut            Export the sky and weather tables (0x87, 0x8c, 0x93, 0x94) and write luts/sky_lut.csv, weather_lut.csv, weather_set_lut.csv,\n                       zone_weather_lut.csv and sky_textures_lut.csv (also part of --all-luts)\n \
 --sky-export         Write the sky tables and every texture they reference into one folder, export/sky/, for the sky viewer page\n \
+--shader-export      Write the shader sources (.fxh/.hlsl, MaterialDefinitions.xml, ZoShaderTechniques.xml) into\n                       export/shaders/ with their original capitalisation. Needs the client manifest: --mnf <...>/game.mnf.\n                       --dry-run only lists them\n \\
 --audio-index        Join the audio names to the sound files: parse every Wwise bank (HIRC) in the readable archives and write luts/audio_name_to_file.csv\n                       (switch group=value -> media id -> manifest entry) and luts/audio_event_to_file.csv (events, where a bank has them). Needs the manifest only\n \
 --item-lut           Export the item visual templates (0x58), part materials (0x50), materials (0x05) and item names (0x171) tables and write luts/items_lut.csv\n \
 --terrain-textures  Parse the terrain texture table (file id 0x29), export every texture it references into export/terrain_textures/\n                       and write luts/terrain_textures_lut.csv. Textures already exported are skipped, so it can be re-run/resumed.\n                       Archives needing fewer than 10 of the textures are exported file-by-file instead of as a whole archive\n \
@@ -314,6 +325,7 @@ Options:\n  \
 --find-rows <ids>      Print those ids' rows side by side from every table (<= 5000 rows) that holds most of them, showing only the bytes that differ\n \
 --find-max-rows <n>  Compare/rows mode: skip tables with more rows than this (terrain tables are ~1000-3000; huge tables only give chance matches)\n \
 --find-same <ids>      ids that share a property (e.g. all water layers, 3+): lists table bytes where ALL of them hold the same value and that value is rare in the table\n \
+--find-colours         Count RGB little endian f32 triplets in every table that has one in its first 1024 bytes; writes luts/find_ids/colours.csv\n \
 --find-table <list>  Only look in these table FileIndex values (fast re-run once you know the table)\n \
 --find-any           Probe every manifest entry, not just category 0x6xxxxxxx tables (slow)\n \
 --find-window <n>    Bytes at the start of each row to scan (default 256)\n \
@@ -321,7 +333,7 @@ Options:\n  \
 --terrain-layers <world>  Export the terrain layer table (0x44) and stitch one world into export/world_0x<id>/terrain_layers/:\n                       one k<kind>_ids.png per kind (colour = layer id) plus k<kind>_legend.csv; kind 2 is the zone map and its legend has the zone names; zone_sky.csv joins the kind-3\n                       (weather) areas to their weather and sky ids\n \
 --terrain-layer-split <kinds|all>  With --terrain-layers: also write k<kind>_layers/id_<id>.png (one full-size mask per layer id) + index.csv
 --terrain-layer-id <kind>:<id>[,...]  With --terrain-layers: only write these ids (implies a split for their kinds)
---world-model-lut    For EVERY world: export its placement files and write luts/worlds/world_0x<id>.csv\n  \
+--world-model-lut    For EVERY world: export its placement files and write luts/worlds/world_0x<id>.csv, plus world_0x<id>_lights.csv\n                       (placed lights from the world and cell placement files)\n  \
                        (model_id,x,y,z; sorted; from the world placement file only). Each placement file is read once.\n \
 --invisible-walls    Find every placed model with the invisible wall diffuse texture, export them, and write their positions and
                        rotations in every world, grouped by zone id -> export/invisible_walls/. --cell-size/--noesis/--dry-run apply\n \
@@ -330,6 +342,8 @@ Options:\n  \
 --source-tree        Browse files by the original art paths found inside them (export/source_tree/: tree\\ of hard links,\n                       _files\\, paths.csv). Reads every file. --dry-run writes only paths.csv and prints the sizes\n \
 --source-size        Total disk space --source-tree would need, by type; exports nothing (same as --source-tree --dry-run)\n  \
 --source-filter <t>  With --source-tree: only paths containing this text, e.g. \\Redguard\\\n \
+--unused-models      List 3D world models that no world places (not creature, item, furniture or keep models) into\n  \
+                       export/unused_models/. Reads every file. --mnf/--oodle/--dry-run apply\n \
 --export-psb2        Write every particle effect into export/psb2/ as <manifest index>.psb2, plus index.csv. Reads every file.\n  \
 --manifest-table     Write the whole manifest as CSV with every row labelled (what it is, world/cell, mesh and texture paths, particle effects, collision, what uses it)\n                       into export/manifest_table/: manifest_table.csv, manifest_unknown.csv (rows still to work out) and\n                       manifest_groups.csv (counts per type). Reads every file, so it is slow. --dry-run shows how much\n \
 --no-read            With --manifest-table: label from the manifest ids and tables only, without reading each file (quick)\n \
@@ -359,6 +373,7 @@ fn parse_args() -> Args {
     let mut list_worlds = false;
     let mut world_lut = false;
     let mut room_lut = false;
+    let mut light_lut = false;
     let mut model_list = false;
     let mut creature_list = false;
     let mut item_list = false;
@@ -382,6 +397,7 @@ fn parse_args() -> Args {
     let mut audio_list = false;
     let mut sky_lut = false;
     let mut sky_export = false;
+    let mut shaders = false;
     let mut audio_index = false;
     let mut keep_key = None;
     let mut alliance: Option<String> = None;
@@ -408,6 +424,7 @@ fn parse_args() -> Args {
     let mut tree_on = false;
     let mut source_filter = None;
     let mut export_psb2 = false;
+    let mut unused = false;
 
     let mut i = 0;
     while i < raw.len() {
@@ -434,6 +451,7 @@ fn parse_args() -> Args {
             "--list-worlds" => list_worlds = true,
             "--world-lut" => world_lut = true,
             "--room-lut" => room_lut = true,
+            "--light-lut" => light_lut = true,
             "--model-lut" => model_list = true,
             "--creature-lut" => creature_list = true,
             "--item-lut" => item_list = true,
@@ -441,11 +459,13 @@ fn parse_args() -> Args {
             "--audio-lut" => audio_list = true,
             "--sky-lut" => sky_lut = true,
             "--sky-export" => sky_export = true,
+            "--shader-export" => shaders = true,
             "--audio-index" => audio_index = true,
             "--size-map" => size_map = true,
             "--world-model-lut" => world_model_lut = true,
             "--with-rot" => lut_rot = true,
             "--export-psb2" => export_psb2 = true,
+            "--unused-models" => unused = true,
             "--all-luts" => all_luts = true,
             "--model-summary" => model_summary = true,
             "--terrain-textures" => terrain_textures = true,
@@ -498,6 +518,7 @@ fn parse_args() -> Args {
                 find_on = true;
             }
             "--find-any" => find.any = true,
+            "--find-colours" => { find.colours = true; find_on = true; }
             "--find-window" => { i += 1; find.window = parse_int_arg(raw.get(i).expect("--find-window needs a byte count")) as usize; }
             "--find-top" => { i += 1; find.top = parse_int_arg(raw.get(i).expect("--find-top needs a count")) as usize; }
             "--find-dump" => { i += 1; find.dump = parse_int_arg(raw.get(i).expect("--find-dump needs a count")) as usize; }
@@ -623,7 +644,7 @@ fn parse_args() -> Args {
         i += 1;
     }
 
-    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || room_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() || invisible || table_on || tree_on || export_psb2 || sky_lut || sky_export {
+    let world = if !model_fis.is_empty() || !creature_ids.is_empty() || !item_models.is_empty() || !scene.is_empty() || list_worlds || world_lut || room_lut || light_lut || model_list || creature_list || item_list || keep_list || audio_list || audio_index || keeps || world_model_lut || all_luts || model_summary || terrain_textures || tl_world.is_some() || find_on || diff_mnf.is_some() || invisible || table_on || tree_on || export_psb2 || sky_lut || sky_export || unused || shaders {
         0
     } else {
         let world_str: &String = match positional.len() {
@@ -653,6 +674,7 @@ fn parse_args() -> Args {
         list_worlds,
         world_lut,
         room_lut,
+        light_lut,
         model_list,
         creature_list,
         item_list,
@@ -677,6 +699,7 @@ fn parse_args() -> Args {
         audio_list,
         sky_lut,
         sky_export,
+        shader_export: shaders,
         audio_index,
         alliance,
         no_auto_variants,
@@ -701,6 +724,7 @@ fn parse_args() -> Args {
         source_tree: tree_on,
         source_filter,
         export_psb2,
+        unused_models: unused,
     }
 }
 
@@ -763,14 +787,54 @@ fn build_room_lut(archive: &Archive, m: &manifest::TableMatch) -> Result<(), Str
     Ok(())
 }
 
-fn build_model_lut(archive: &Archive, m: &manifest::TableMatch) -> Result<(), String> {
+/// Row id -> name for every model list row; rows without a lang name get the mesh or file name of their model.
+fn model_row_names(archive: &Archive, rows: &model_export::RowMap, m: &manifest::TableMatch, args: &Args) -> Result<HashMap<u32, String>, String> {
     let data = table_bytes(archive, m, "Model list")?;
-    let names = lang_group(archive, model::MODEL_NAME_GROUP);
+    let records = model::parse(&data).map_err(|e| format!("Error parsing model list (index {}): {}", m.index, e))?;
+    let lang = lang_group(archive, model::MODEL_NAME_GROUP);
+    let cache = model_export::ReadCache::new();
+    let mesh_names = |ids: &[u32]| -> HashMap<u32, String> {
+        let opts = model_export::Options {
+            archive,
+            manifest: rows,
+            cache: &cache,
+            out_root: Path::new(LUT_DIR),
+            dry_run: args.dry_run,
+            noesis: &args.noesis,
+        };
+        model_export::mesh_names(ids, &opts)
+    };
+    let file_name = |fi: u32| -> Option<String> {
+        let entry = rows.get(&fi)?.first()?.index;
+        let path = archive.name(archive.entries().get(entry as usize)?)?;
+        Path::new(&path.replace('\\', "/")).file_stem().map(|s| s.to_string_lossy().into_owned())
+    };
+    Ok(model::display_names(&records, &lang, &mesh_names, &file_name))
+}
+
+fn build_model_lut(archive: &Archive, m: &manifest::TableMatch, names: &HashMap<u32, String>) -> Result<(), String> {
+    let data = table_bytes(archive, m, "Model list")?;
     std::fs::create_dir_all(LUT_DIR).map_err(|e| format!("failed to create luts dir: {}", e))?;
     let out_path = Path::new(LUT_DIR).join("models_lut.csv");
-    let n = model::parse_and_write(&data, &names, &out_path)
+    let n = model::parse_and_write(&data, names, &out_path)
         .map_err(|e| format!("Error parsing model list (index {}): {}", m.index, e))?;
     println!("Wrote {} models -> {}", n, out_path.display());
+    Ok(())
+}
+
+/// Lights of every fixture, furniture or not.
+fn build_light_lut(archive: &Archive, found: &[manifest::TableMatch], names: &HashMap<u32, String>) -> Result<(), String> {
+    let mut data = Vec::new();
+    for (m, (_, label)) in found.iter().zip(LIGHT_TABLES.iter()) {
+        data.push(table_bytes(archive, m, label)?);
+    }
+    let tables = light_lut::Tables { models: &data[0], fixtures: &data[1], fx_defs: &data[2], fx_lights: &data[3], lights: &data[4] };
+    let s = light_lut::write(&tables, names, Path::new(LUT_DIR))?;
+    println!("Wrote {} light rows -> {}/{}", s.rows, LUT_DIR, light_lut::OUT_NAME);
+    println!("  {} of {} fixtures have a light; {} of those are not in the model list.", s.lit_fixtures, s.fixtures, s.lit_without_model);
+    println!("  links found: model->fixture {}/{}, fixture->effect {}/{}, effect->light node {}/{}, node->light {}/{}",
+        s.model_fixtures.0, s.model_fixtures.1, s.effects.0, s.effects.1,
+        s.light_components.0, s.light_components.1, s.node_lights.0, s.node_lights.1);
     Ok(())
 }
 
@@ -959,6 +1023,14 @@ const ITEM_TABLES: [(u32, &str); 4] = [
     (items::ITEM_NAME_TABLE_DEF, "item names"),
 ];
 
+const LIGHT_TABLES: [(u32, &str); 5] = [
+    (manifest::MODEL_LIST_FILE_INDEX, "model list"),
+    (light_lut::FIXTURE_TABLE, "fixtures"),
+    (light_lut::FX_DEF_TABLE, "FxDef"),
+    (light_lut::FX_LIGHT_DEF_TABLE, "FxLightDef"),
+    (light_lut::LIGHT_DEF_TABLE, "LightDef"),
+];
+
 fn sky_tables(archive: &Archive) -> Result<sky::Tables, String> {
     let mut out: sky::Tables = Default::default();
     for (i, (fi, label, _)) in sky::TABLES.iter().enumerate() {
@@ -1039,10 +1111,13 @@ fn run_core_luts(archive: &Archive, rows: &model_export::RowMap, args: &Args) ->
     let creature_set = table_matches(archive, &CREATURE_TABLES)?;
     let keep_m = table_match(archive, keep_export::KEEPS_FILE_INDEX, "keeps")?;
     let item_set = table_matches(archive, &ITEM_TABLES)?;
+    let light_set = table_matches(archive, &LIGHT_TABLES);
 
     if args.dry_run {
         let mut all: Vec<u32> = [world.index, room_m.index, model_m.index, keep_m.index].to_vec();
         all.extend(creature_set.iter().chain(item_set.iter()).map(|m| m.index));
+        // the model list is already in the plan
+        all.extend(light_set.iter().flatten().skip(1).map(|m| m.index));
         print_plan(archive, "table", &all);
         return Ok(());
     }
@@ -1051,9 +1126,17 @@ fn run_core_luts(archive: &Archive, rows: &model_export::RowMap, args: &Args) ->
     println!();
     if let Err(e) = build_world_lut(archive, &world) { errors.push(e); }
     if let Err(e) = build_room_lut(archive, &room_m) { errors.push(e); }
-    if let Err(e) = build_model_lut(archive, &model_m) { errors.push(e); }
+    // resolved once, shared by the model and light LUTs
+    let model_names = model_row_names(archive, rows, &model_m, args);
+    match &model_names {
+        Ok(n) => if let Err(e) = build_model_lut(archive, &model_m, n) { errors.push(e); },
+        Err(e) => errors.push(e.clone()),
+    }
     if let Err(e) = build_creature_lut(archive, &creature_set) { errors.push(e); }
     if let Err(e) = build_item_lut(archive, rows, &item_set, args) { errors.push(e); }
+    let no_names = HashMap::new();
+    let names = model_names.as_ref().unwrap_or(&no_names);
+    if let Err(e) = light_set.and_then(|set| build_light_lut(archive, &set, names)) { errors.push(e); }
     // if let Err(e) = build_keep_lut(archive, &keep_m) { errors.push(e); }
 
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
@@ -1066,6 +1149,7 @@ fn run_world_model_lut(archive: &Archive, args: &Args) -> Result<(), String> {
         out_dir: &out_dir,
         only_worlds: &args.lut_worlds,
         with_rot: args.lut_rot,
+        cell_size: args.cell_size,
         dry_run: args.dry_run,
     };
     world_models::run(&a)?;
@@ -1377,6 +1461,13 @@ fn main() {
         Ok(a) => a,
         Err(e) => { eprintln!("{}", e); std::process::exit(1); }
     };
+    if args.shader_export {
+        let out_dir = Path::new(FINAL_EXPORT_DIR).join("shaders");
+        let a = shader_export::RunArgs { archive: &archive, out_dir: &out_dir, dry_run: args.dry_run };
+        if let Err(e) = shader_export::run(&a) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
     // FileIndex -> entries (Unk1 == 0): how texture/model references are resolved.
     let rows = model_export::build_rows(archive.entries());
     // Entries read for models/textures, shared within this run (item parts share textures); bounded by `trim`.
@@ -1449,7 +1540,7 @@ fn main() {
     if args.all_luts {
         let mut failed: Vec<&str> = Vec::new();
         println!("===== [1/3] world, model, creature, item and keep LUTs =====");
-        if let Err(e) = run_core_luts(&archive, &rows, &args) { eprintln!("{}", e); failed.push("world/model/creature/item/keep LUTs"); }
+        if let Err(e) = run_core_luts(&archive, &rows, &args) { eprintln!("{}", e); failed.push("world/model/creature/item/keep/light LUTs"); }
         println!("\n===== [2/3] per-world model LUTs =====");
         if let Err(e) = run_world_model_lut(&archive, &args) { eprintln!("{}", e); failed.push("per-world model LUTs"); }
         println!("\n===== [3/3] sky and weather LUTs =====");
@@ -1482,6 +1573,13 @@ fn main() {
 
     if args.sky_lut {
         if let Err(e) = run_sky_luts(&archive, &rows, &args) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
+    if args.unused_models {
+        let dest = Path::new(FINAL_EXPORT_DIR).join("unused_models");
+        let a = unused_models::RunArgs { archive: &archive, rows: &rows, out_dir: &dest, dry_run: args.dry_run };
+        if let Err(e) = unused_models::run(&a) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
 
@@ -1818,13 +1916,27 @@ fn main() {
         return;
     }
 
+    if args.light_lut {
+        let found = match table_matches(&archive, &LIGHT_TABLES) {
+            Ok(f) => f,
+            Err(e) => { eprintln!("{}", e); std::process::exit(1); }
+        };
+        if args.dry_run {
+            let idx: Vec<u32> = found.iter().map(|m| m.index).collect();
+            print_plan(&archive, "table", &idx);
+            return;
+        }
+        if let Err(e) = model_row_names(&archive, &rows, &found[0], &args).and_then(|n| build_light_lut(&archive, &found, &n)) { eprintln!("{}", e); std::process::exit(1); }
+        return;
+    }
+
     if args.model_list {
         let m = match table_match(&archive, manifest::MODEL_LIST_FILE_INDEX, "Model list") {
             Ok(m) => m,
             Err(e) => { eprintln!("{}", e); std::process::exit(1); }
         };
         if args.dry_run { print_plan(&archive, "table", &[m.index]); return; }
-        if let Err(e) = build_model_lut(&archive, &m) { eprintln!("{}", e); std::process::exit(1); }
+        if let Err(e) = model_row_names(&archive, &rows, &m, &args).and_then(|n| build_model_lut(&archive, &m, &n)) { eprintln!("{}", e); std::process::exit(1); }
         return;
     }
 
@@ -2026,6 +2138,8 @@ fn main() {
     let mut loaded_per_channel: HashMap<usize, usize> = HashMap::new();
     let mut files_loaded = 0usize;
     let mut errors = 0usize;
+    // byte 0 of record 8 (foliage atlas tile) per cell, for the clutter image
+    let mut clutter_cells: std::collections::BTreeMap<(u32, u32), Vec<u8>> = Default::default();
 
     let mut read_cb = |e: &eso_common::mnf::MnfFileEntry, data: Result<Vec<u8>, String>| {
         let bytes = match data {
@@ -2040,6 +2154,9 @@ fn main() {
                     files_loaded += 1;
                     if let Some(b) = blend.as_mut() {
                         if let Err(msg) = b.add_cell(x, z, &file) { eprintln!("\tWarning: {}: {}", label, msg); errors += 1; }
+                        if let Some(RawTile::Planes4 { p0, width: 64, height: 64, .. }) = file.channel_tile_raw(8) {
+                            clutter_cells.insert((x, z), p0.iter().map(|&v| v as u8).collect());
+                        }
                     }
                 let col = x - min_x;
                     let row = max_z - z;
@@ -2299,6 +2416,16 @@ fn main() {
         let lut = Path::new(LUT_DIR).join("terrain_textures_lut.csv");
         let textures = Path::new(FINAL_EXPORT_DIR).join("terrain_textures");
         if let Err(e) = b.finish(&lut, &textures) { eprintln!("Error writing terrain blend data: {}", e); }
+    }
+
+    // replaces the raw 08_clutter_rgba.png with one coloured by foliage tile, with the tiles as legend
+    if !clutter_cells.is_empty() {
+        let atlas = scene_clutter::atlas(&archive, args.world).and_then(|(dds, cols, _)| {
+            image::load_from_memory(&dds).map(|i| (i.to_rgba8(), cols)).map_err(|e| format!("foliage atlas: {}", e))
+        });
+        if let Err(e) = &atlas { eprintln!("\tWarning: {} (the clutter legend will have no pictures)", e); }
+        let path = output_dir.join(format!("{}_rgba.png", channel_label(8)));
+        if let Err(e) = terrain_legend::write_clutter(&path, &clutter_cells, atlas.ok()) { eprintln!("{}", e); }
     }
 
     write_placements(&archive, placement_match.as_ref(), &cell_pm, &output_dir);

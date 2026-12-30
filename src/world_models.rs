@@ -8,7 +8,9 @@
 //! * Source is the world's two per-world placement files: the primary one (manifest type 0x02) and the secondary one
 //!   (type 0x01, same record layout, different models), merged into one CSV. The secondary file is optional: if its
 //!   archive is not available the world is still written from the primary file alone. The per-cell placement files
-//!   are not read here.
+//!   add no model rows.
+//! * Placed lights go to a second file, `world_0x<id>_lights.csv` (see zone_lights.rs), read from both world files
+//!   and every cell file. It is only written when all of them were read and parsed, and never affects the model CSV.
 //! * Positions are rounded to 0.01, rotations to 0.0001 rad, and written without trailing zeros
 //!   ("1234.5", not "1234.50").
 //! * Rows are sorted (model, x, y, z, rot), so a patch that adds/removes one instance changes exactly one
@@ -29,6 +31,7 @@ use std::path::Path;
 
 use crate::archive::Archive;
 use crate::manifest;
+use crate::zone_lights::{self, Light, Source};
 
 const INSTANCE_SIZE: usize = 96;
 const OFF_ROT: usize = 16;
@@ -134,6 +137,7 @@ fn write_csv(path: &Path, rows: &mut Vec<Row>, with_rot: bool) -> io::Result<()>
 struct Job {
     world: u32,
     index: u32,
+    source: Source,
 }
 
 struct WorldState {
@@ -142,8 +146,18 @@ struct WorldState {
     failed: bool,
 }
 
+struct LightState {
+    remaining: usize,
+    lights: Vec<Light>,
+    failed: bool,
+}
+
 #[derive(Default)]
 struct Tally {
+    light_files: usize,
+    lights: usize,
+    lit_worlds: usize,
+    lights_failed: Vec<u32>,
     written: usize,
     rows: usize,
     failed: Vec<u32>,
@@ -156,7 +170,56 @@ pub struct RunArgs<'a> {
     /// Empty = every world in the manifest.
     pub only_worlds: &'a [u32],
     pub with_rot: bool,
+    /// World units per cell, for the cell-local light positions.
+    pub cell_size: f64,
     pub dry_run: bool,
+}
+
+/// Feed one placement file to its world's light list; writes the CSV after the world's last file.
+fn process_lights(
+    j: &Job,
+    data: &Result<Vec<u8>, String>,
+    states: &mut HashMap<u32, LightState>,
+    a: &RunArgs,
+    t: &mut Tally,
+) {
+    let Some(st) = states.get_mut(&j.world) else { return };
+    let parsed = match data {
+        Ok(bytes) => zone_lights::parse(bytes, j.source),
+        Err(e) => Err(e.clone()),
+    };
+    match parsed {
+        Ok(mut l) => {
+            zone_lights::to_world(&mut l, a.cell_size);
+            st.lights.append(&mut l);
+        }
+        Err(e) => {
+            eprintln!("  world 0x{:x} lights (index {}): {}", j.world, j.index, e);
+            st.failed = true;
+        }
+    }
+    st.remaining -= 1;
+    if st.remaining > 0 {
+        return;
+    }
+
+    let st = states.remove(&j.world).unwrap();
+    if st.failed {
+        t.lights_failed.push(j.world);
+        return;
+    }
+    let out = a.out_dir.join(format!("world_0x{:03x}_lights.csv", j.world));
+    match zone_lights::write_csv(&out, &st.lights) {
+        Ok(()) => {
+            t.light_files += 1;
+            t.lights += st.lights.len();
+            t.lit_worlds += usize::from(!st.lights.is_empty());
+        }
+        Err(e) => {
+            eprintln!("  failed to write {}: {}", out.display(), e);
+            t.lights_failed.push(j.world);
+        }
+    }
 }
 
 fn process(
@@ -227,32 +290,61 @@ pub fn run(a: &RunArgs) -> Result<(), String> {
         &[manifest::PLACEMENT_TYPE, manifest::PLACEMENT_TYPE_SECONDARY],
     );
 
+    let cells = manifest::filter_cell_placement_manifest_all(entries);
+
     let mut by_arch: BTreeMap<u32, Vec<Job>> = BTreeMap::new();
     let mut states: HashMap<u32, WorldState> = HashMap::new();
+    let mut light_states: HashMap<u32, LightState> = HashMap::new();
     let (mut no_placement, mut unavailable) = (0usize, 0usize);
     let (mut with_secondary, mut secondary_unavailable) = (0usize, 0usize);
+    let mut lights_incomplete = 0usize;
 
     for &w in &worlds {
-        let Some(p) = placements.get(&(w, manifest::PLACEMENT_TYPE)) else {
-            no_placement += 1;
-            continue;
-        };
-        if !available(p.arch) {
-            unavailable += 1;
-            continue;
-        }
-        let mut remaining = 1;
-        by_arch.entry(p.arch).or_default().push(Job { world: w, index: p.index });
-        match placements.get(&(w, manifest::PLACEMENT_TYPE_SECONDARY)) {
-            Some(s) if available(s.arch) => {
-                remaining += 1;
-                with_secondary += 1;
-                by_arch.entry(s.arch).or_default().push(Job { world: w, index: s.index });
+        // Light files: both world files and every cell file, all or nothing.
+        let mut light_jobs: Vec<(u32, Job)> = Vec::new();
+        let mut lights_complete = true;
+        let world_files = [
+            (placements.get(&(w, manifest::PLACEMENT_TYPE)), Source::World),
+            (placements.get(&(w, manifest::PLACEMENT_TYPE_SECONDARY)), Source::WorldSecondary),
+        ];
+        let sources = world_files
+            .into_iter()
+            .filter_map(|(p, src)| p.map(|p| (p.arch, p.index, src)))
+            .chain(cells.get(&w).into_iter().flatten().map(|c| (c.arch, c.index, Source::Cell(c.x, c.z))));
+        for (arch, index, source) in sources {
+            if available(arch) {
+                light_jobs.push((arch, Job { world: w, index, source }));
+            } else {
+                lights_complete = false;
             }
-            Some(_) => secondary_unavailable += 1,
-            None => {}
         }
-        states.insert(w, WorldState { remaining, rows: Vec::new(), failed: false });
+        if !lights_complete {
+            lights_incomplete += 1;
+        } else if !light_jobs.is_empty() {
+            light_states.insert(w, LightState { remaining: light_jobs.len(), lights: Vec::new(), failed: false });
+        }
+
+        // Model rows come from the world files only; without a primary file there is no model CSV.
+        match placements.get(&(w, manifest::PLACEMENT_TYPE)) {
+            None => no_placement += 1,
+            Some(p) if !available(p.arch) => unavailable += 1,
+            Some(_) => {
+                let mut remaining = 1;
+                match placements.get(&(w, manifest::PLACEMENT_TYPE_SECONDARY)) {
+                    Some(s) if available(s.arch) => {
+                        remaining += 1;
+                        with_secondary += 1;
+                    }
+                    Some(_) => secondary_unavailable += 1,
+                    None => {}
+                }
+                states.insert(w, WorldState { remaining, rows: Vec::new(), failed: false });
+            }
+        }
+
+        for (arch, job) in light_jobs {
+            by_arch.entry(arch).or_default().push(job);
+        }
     }
     println!(
         "{} world(s) to process across {} archive(s); {} without placement files, {} skipped (archive not available).",
@@ -261,6 +353,10 @@ pub fn run(a: &RunArgs) -> Result<(), String> {
     println!(
         "{} world(s) also have a secondary placement file; {} more have one in an unavailable archive (written from the primary file only).",
         with_secondary, secondary_unavailable
+    );
+    println!(
+        "Lights: {} world(s) to read; {} skipped (some placement files are in an unavailable archive).",
+        light_states.len(), lights_incomplete
     );
 
     let mut tally = Tally::default();
@@ -283,12 +379,27 @@ pub fn run(a: &RunArgs) -> Result<(), String> {
     a.archive.read_each(&wanted, |e, data| {
         let Some(jobs) = jobs_by_index.get(&e.index) else { return };
         for j in jobs.iter() {
-            let d = data.clone();
-            process(j, d, &mut states, a, &mut tally);
+            process_lights(j, &data, &mut light_states, a, &mut tally);
+            // Cell files only carry lights. World files only feed model rows if that world has a model state.
+            if !matches!(j.source, Source::Cell(..)) {
+                process(j, data.clone(), &mut states, a, &mut tally);
+            }
         }
     });
 
     println!("\nWrote {} world file(s), {} instance row(s) -> {}", tally.written, tally.rows, a.out_dir.display());
+    println!(
+        "Wrote {} light file(s), {} light(s) in {} world(s)",
+        tally.light_files, tally.lights, tally.lit_worlds
+    );
+    // Light problems are reported but do not fail the run: the model CSVs do not depend on them.
+    if !tally.lights_failed.is_empty() || !light_states.is_empty() {
+        let mut bad = tally.lights_failed.clone();
+        bad.extend(light_states.keys());
+        bad.sort_unstable();
+        let list: Vec<String> = bad.iter().map(|w| format!("0x{:x}", w)).collect();
+        eprintln!("{} world(s) have no new light file (existing one left untouched): {}", bad.len(), list.join(", "));
+    }
     if !tally.failed.is_empty() {
         tally.failed.sort_unstable();
         let list: Vec<String> = tally.failed.iter().map(|w| format!("0x{:x}", w)).collect();

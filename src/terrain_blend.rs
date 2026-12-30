@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::landfile::{LandFile, RawTile};
 use crate::lodmesh::TERRAIN_CELL_SIZE;
+use crate::terrain_legend::{self, Cell};
 
 /// `ORDERS[o][k]` = byte of the texel that holds the k-th slot of a group.
 const ORDERS: [(&str, [usize; 4]); 2] = [("rgba", [0, 1, 2, 3]), ("bgra", [2, 1, 0, 3])];
@@ -121,6 +122,18 @@ impl BlendExport {
         };
         write("terrain_blend.json", &doc.to_string())?;
         write("build_terrain.py", &SCRIPT.replace("__DATA_DIR__", &abs(&self.dir)))?;
+
+        // readable world images with texture legends (they replace the raw stitched 02..05 blend PNGs)
+        let cells: Vec<Cell> = doc["cells"].as_array().into_iter().flatten().map(|c| Cell {
+            x: c["x"].as_u64().unwrap_or(0) as u32,
+            z: c["z"].as_u64().unwrap_or(0) as u32,
+            stem: c["stem"].as_str().unwrap_or("").to_string(),
+            ids: std::array::from_fn(|i| c["ids"][i].as_u64().unwrap_or(0) as u32),
+            tint: c["tint"].as_bool().unwrap_or(false),
+        }).collect();
+        if let Some(world_dir) = self.dir.parent() {
+            terrain_legend::write_terrain(world_dir, &self.dir, &cells, map, lut_csv, texture_dir)?;
+        }
         println!("Saved blend data for {} cell(s) -> {}", doc["cells"].as_array().map_or(0, |a| a.len()), self.dir.display());
         Ok(())
     }
@@ -134,7 +147,12 @@ DATA_DIR = r"__DATA_DIR__"
 TILE_SCALE = 1.0      # texture repeat length = LUT 'scale' * TILE_SCALE game units (a guess, tune by eye)
 UNIT_SCALE = 1.0      # keep equal to UNIT_SCALE in the scene script
 TINT = 1.0            # strength of the channel 1 multiply, 0 = off
-NORMAL_STRENGTH = 1.0 # 0 = no normal maps
+SATURATION = 1.3      # colour strength of the finished ground; 1 = the textures as stored
+CONTRAST = 0.12       # extra contrast; 0 = none
+NORMAL_STRENGTH = 2.0 # scales the slope of the normal maps; 1 = as stored, 0 = no normal maps
+BLEND_SHARPNESS = 1.5 # >1 makes the dominant texture stand out where layers mix; 1 = the raw weights
+STANDARD_VIEW = True  # Blender's default AgX view transform washes colours out; use 'Standard' instead
+NORMAL_LAYOUT = None  # force 'RGB', 'AG' or 'RG' if the auto-detection printed in the console is wrong
 FLIP_GREEN = True     # DirectX-style normal maps; set False if bumps look like dents
 ONLY = None           # e.g. (10, 12, 20, 22) = x0, x1, z0, z1 inclusive; None = every cell
 
@@ -157,6 +175,8 @@ def image(path, data=False):
 _LAYOUT = {}
 def normal_layout(img):
     """Which channels hold x and y: 'RGB', 'AG' (x in alpha), 'RG', or None if it does not look like a normal map."""
+    if NORMAL_LAYOUT:
+        return NORMAL_LAYOUT
     if img.name not in _LAYOUT:
         px = array('f', [0.0]) * len(img.pixels)
         img.pixels.foreach_get(px)
@@ -164,9 +184,11 @@ def normal_layout(img):
         picks = range(0, len(px), step)
         r, g, b, a = (sum(px[i + k] for i in picks) / len(picks) for k in range(4))
         mid = lambda v: abs(v - 0.5) < 0.2
+        alpha = [px[i + 3] for i in picks]
+        alpha_varies = max(alpha) - min(alpha) > 0.15
         if mid(r) and mid(g) and b > 0.75:
             kind = 'RGB'
-        elif mid(a) and mid(g) and (r > 0.8 or r < 0.05):
+        elif mid(a) and mid(g) and (r > 0.8 or r < 0.05 or alpha_varies):
             kind = 'AG'
         elif mid(r) and mid(g):
             kind = 'RG'
@@ -241,6 +263,8 @@ def material(cell):
             link(t.outputs['Color'], sep.inputs[0])
             splats[group] = [sep.outputs[0], sep.outputs[1], sep.outputs[2], t.outputs['Alpha']]
         weight = splats[group][byte]
+        if BLEND_SHARPNESS != 1.0:
+            weight = math('POWER', weight, BLEND_SHARPNESS)
 
         row = LUT.get(tid)
         path = os.path.join(D['texture_dir'], row['tex1_file']) if row and row['tex1_file'] else ''
@@ -269,7 +293,8 @@ def material(cell):
                     if FLIP_GREEN:
                         y = math('MULTIPLY', y, -1.0)
                     zz = math('SUBTRACT', 1.0, math('ADD', math('MULTIPLY', x, x), math('MULTIPLY', y, y)))
-                    bump = combine(x, y, math('SQRT', math('MAXIMUM', zz, 0.0), 0.0))
+                    bump = combine(math('MULTIPLY', x, NORMAL_STRENGTH), math('MULTIPLY', y, NORMAL_STRENGTH),
+                                   math('SQRT', math('MAXIMUM', zz, 0.0), 0.0))
             bump = vmath('SCALE', bump, scale=weight)
             normal = bump if normal is None else vmath('ADD', normal, bump)
 
@@ -279,8 +304,8 @@ def material(cell):
 
     if colour is None:
         return mat
-    # weights do not always add up to exactly 1, so normalise
-    colour = vmath('SCALE', colour, scale=math('DIVIDE', 1.0, math('MAXIMUM', total, 0.001)))
+    # weights do not always add up to exactly 1, so normalise (the floor is tiny: sharpened weights can be small)
+    colour = vmath('SCALE', colour, scale=math('DIVIDE', 1.0, math('MAXIMUM', total, 0.000001)))
     if cell['tint'] and TINT > 0:
         t = tex(image(stem + '_tint.png'), extend='EXTEND')
         mix = N('ShaderNodeMix')
@@ -290,6 +315,16 @@ def material(cell):
         link(colour, sockets[0])
         link(t.outputs['Color'], sockets[1])
         colour = next(s for s in mix.outputs if s.type == 'RGBA')
+    if SATURATION != 1.0:
+        hsv = N('ShaderNodeHueSaturation')
+        hsv.inputs['Saturation'].default_value = SATURATION
+        link(colour, hsv.inputs['Color'])
+        colour = hsv.outputs['Color']
+    if CONTRAST != 0.0:
+        bc = N('ShaderNodeBrightContrast')
+        bc.inputs['Contrast'].default_value = CONTRAST
+        link(colour, bc.inputs['Color'])
+        colour = bc.outputs['Color']
     link(colour, bsdf.inputs['Base Color'])
 
     if normal is not None:
@@ -297,11 +332,13 @@ def material(cell):
         half = combine(0.5, 0.5, 0.5)
         nm = N('ShaderNodeNormalMap')
         nm.uv_map = 'cell'   # its tangents run along +X / +Y, the same directions as the world-space tiling
-        nm.inputs['Strength'].default_value = NORMAL_STRENGTH
+        nm.inputs['Strength'].default_value = 1.0   # NORMAL_STRENGTH is already in the x/y slopes
         link(vmath('ADD', vmath('SCALE', unit, scale=0.5), half), nm.inputs['Color'])
         link(nm.outputs['Normal'], bsdf.inputs['Normal'])
     return mat
 
+if STANDARD_VIEW:
+    bpy.context.scene.view_settings.view_transform = 'Standard'
 collection = bpy.data.collections.new('terrain_blend')
 bpy.context.scene.collection.children.link(collection)
 size = D['cell_size']

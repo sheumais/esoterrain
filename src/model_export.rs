@@ -1946,6 +1946,14 @@ pub fn run_with_textures(model_fi: u32, tex: Option<[u32; 3]>, skel: Option<u32>
                                 }
                             }
                             if let Some(r) = role {
+                                // "blended" with a fully opaque alpha channel is opaque; blending it only
+                                // causes sorting artefacts (e.g. the Blackreach glow rocks, alpha mode 5)
+                                if r == 0 && mat_png[mat_i].png[0].is_none() && mat_png[mat_i].alpha == AlphaMode::Blend
+                                    && !water.contains(&mats[mat_i].key)
+                                    && img.to_rgba8().pixels().all(|p| p[3] == 255)
+                                {
+                                    mat_png[mat_i].alpha = AlphaMode::None;
+                                }
                                 if mat_png[mat_i].png[r].is_none() {
                                     let linked = linked_png(&img, r, mats[mat_i].alpha, row.index, &out_dir)
                                         .unwrap_or_else(|e| {

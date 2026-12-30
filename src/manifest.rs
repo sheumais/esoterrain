@@ -278,6 +278,21 @@ pub fn filter_cell_placement_manifest(entries: &[MnfFileEntry], world: u32) -> V
     out
 }
 
+/// The cell placement files of every world in ONE pass: world -> files.
+pub fn filter_cell_placement_manifest_all(entries: &[MnfFileEntry]) -> HashMap<u32, Vec<CellPlacementMatch>> {
+    let mut out: HashMap<u32, Vec<CellPlacementMatch>> = HashMap::new();
+    for e in entries {
+        let unk1 = e.unknown1;
+        if (unk1 >> 16) != CELL_HIGH_MARKER || (unk1 & TYPE_MASK) != CELL_PLACEMENT_TYPE {
+            continue;
+        }
+        out.entry((unk1 >> 5) & WORLD_MASK).or_default().push(CellPlacementMatch {
+            index: e.index, x: e.file_index >> 16, z: e.file_index & 0xFFFF, arch: e.archive_index as u32,
+        });
+    }
+    out
+}
+
 /// Manifest file type (low 5 bits of Unk1) of the terrain LOD mesh files - entry 0x0A ("terrain-lod") in the world TOC.
 pub const TERRAIN_LOD_TYPE: u32 = 0x0A;
 

@@ -156,7 +156,13 @@ pub fn parse_bytes(buf: &[u8]) -> io::Result<Value> {
     }
 
     let after_instances = instance_array_start + instance_count * INSTANCE_SIZE;
-    let rtree_start = after_instances + 12;
+    // Light block (zone_lights.rs): 12 bytes when empty. Keep it, so --scene can read the lights.
+    let block = buf.get(after_instances..).unwrap_or(&[]);
+    let block_len = crate::zone_lights::parse_block(block, crate::zone_lights::Source::World)
+        .ok()
+        .map(|(_, len)| len)
+        .filter(|&len| block[len..].starts_with(b"RTRE"));
+    let rtree_start = after_instances + block_len.unwrap_or(12);
 
     let mut rtree_headers = Vec::with_capacity(4);
     let mut off = rtree_start;
@@ -175,6 +181,7 @@ pub fn parse_bytes(buf: &[u8]) -> io::Result<Value> {
     Ok(json!({
         "header": header_val,
         "instances": instances,
+        "extra_section": { "hex": block_len.map(|len| hex_encode(&block[..len])) },
         "rtree_headers": rtree_headers,
         "trees": trees,
     }))
@@ -187,4 +194,4 @@ pub fn parse_and_write(input: &[u8], output: &Path) -> io::Result<()> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     fs::write(output, s)?;
     Ok(())
-}
+}

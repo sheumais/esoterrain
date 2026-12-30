@@ -190,7 +190,7 @@ pub struct LutRow {
 }
 
 /// Split one CSV line, honouring double quotes ("" is an escaped quote). Names can contain commas.
-fn split_csv(line: &str) -> Vec<String> {
+pub(crate) fn split_csv(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;

@@ -10,3 +10,6 @@ serde_json = "1"
 flate2 = "1.1.11"
 eso_common = {git = "https://github.com/sheumais/eso_common" }
 eso_extract_data = {git = "https://github.com/sheumais/eso_extract_data" }
+
+[patch."https://github.com/sheumais/eso_common"]
+eso_common = { path = "../eso_common" }

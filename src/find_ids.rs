@@ -60,11 +60,13 @@ pub struct Opts {
     pub rows: Vec<u32>,
     /// Same-value mode: ids that should share a rare byte value (e.g. every water layer).
     pub same: Vec<u32>,
+    /// Colour mode: count RGB little endian float triplets per table (needs no ids).
+    pub colours: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { ids: Vec::new(), tables: Vec::new(), any: false, window: 256, top: 15, dump: 3, yes: Vec::new(), no: Vec::new(), max_rows: 0, rows: Vec::new(), same: Vec::new() }
+        Opts { ids: Vec::new(), tables: Vec::new(), any: false, window: 256, top: 15, dump: 3, yes: Vec::new(), no: Vec::new(), max_rows: 0, rows: Vec::new(), same: Vec::new(), colours: false }
     }
 }
 
@@ -639,7 +641,97 @@ fn run_same(archive: &crate::archive::Archive, opts: &Opts, out_dir: &Path) -> R
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------
+// Colour mode: which tables hold RGB float triplets?
+// ------------------------------------------------------------------------------------------------
+
+/// Only a table with a triplet lying wholly inside this many leading bytes is counted.
+const COLOUR_PROBE: usize = 1024;
+
+/// A deliberately strict test, so that zeros, integers, flags, greys and axis vectors do not count:
+/// every component is 0 or in 1/255..=1, at least two are strictly between 0 and 1, they are not all
+/// equal, and together they are not a unit vector (a direction).
+fn is_colour(c: [f32; 3]) -> bool {
+    let in_range = c.iter().all(|&v| v == 0.0 || (1.0 / 255.0..=1.0).contains(&v));
+    let fractions = c.iter().filter(|&&v| v > 0.0 && v < 1.0).count();
+    let grey = c[0] == c[1] && c[1] == c[2];
+    let unit = (c.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-3;
+    in_range && fractions >= 2 && !grey && !unit
+}
+
+/// Non-overlapping colour triplets of little endian f32 in `d`. Every byte offset is tried, because strings in a row
+/// shift alignment. Returns (number found, whether any lies wholly within the first `COLOUR_PROBE` bytes).
+fn colour_triplets(d: &[u8]) -> (usize, bool) {
+    let (mut o, mut n, mut early) = (0, 0, false);
+    while o + 12 <= d.len() {
+        let c = [0, 4, 8].map(|k| f32::from_le_bytes([d[o + k], d[o + k + 1], d[o + k + 2], d[o + k + 3]]));
+        if is_colour(c) {
+            early |= o + 12 <= COLOUR_PROBE;
+            n += 1;
+            o += 12;
+        } else {
+            o += 1;
+        }
+    }
+    (n, early)
+}
+
+/// Triplets in the whole table, or `None` if there is none in the first bytes.
+pub fn colour_count(d: &[u8]) -> Option<usize> {
+    if !colour_triplets(&d[..d.len().min(COLOUR_PROBE)]).1 {
+        return None;
+    }
+    Some(colour_triplets(d).0)
+}
+
+fn run_colours(archive: &crate::archive::Archive, opts: &Opts, out_dir: &Path) -> Result<(), String> {
+    let mut ents: Vec<_> = archive.entries().iter()
+        .filter(|e| opts.any || (e.unknown1 >> 28) == 0x6)
+        .filter(|e| opts.tables.is_empty() || opts.tables.contains(&e.file_index))
+        .filter(|e| e.size >= (HDR + REC_HDR) as u32)
+        .collect();
+    // archive/offset order = one sequential pass over each DAT
+    ents.sort_by_key(|e| (e.archive_index, e.offset));
+    println!("Checking {} table entr{} for colour triplets...", ents.len(), if ents.len() == 1 { "y" } else { "ies" });
+
+    struct Res { entry: u32, fi: u32, unk1: u32, bytes: usize, count: usize, name: String }
+    let mut all: Vec<Res> = Vec::new();
+    let (mut tables, mut failed) = (0usize, 0usize);
+    for (n, e) in ents.iter().enumerate() {
+        match archive.table(e.index) {
+            Ok(bytes) => {
+                tables += 1;
+                if let Some(count) = colour_count(&bytes) {
+                    all.push(Res { entry: e.index, fi: e.file_index, unk1: e.unknown1, bytes: bytes.len(), count,
+                        name: archive.name(e).unwrap_or("").to_string() });
+                }
+            }
+            Err(_) => failed += 1,
+        }
+        if (n + 1) % 200 == 0 { eprintln!("  ...{}/{} entries", n + 1, ents.len()); }
+    }
+    println!("Scanned {} table(s); {} unreadable; {} with colour triplets in the first {} bytes.", tables, failed, all.len(), COLOUR_PROBE);
+    if all.is_empty() { return Ok(()); }
+    all.sort_by(|a, b| b.count.cmp(&a.count).then(a.entry.cmp(&b.entry)));
+
+    println!("\n{:>7} {:>10} {:>10} {:>9}  name", "entry", "FileIndex", "bytes", "triplets");
+    let dir = out_dir.join("find_ids");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create '{}': {}", dir.display(), e))?;
+    let p = dir.join("colours.csv");
+    let io = |e: std::io::Error| format!("failed to write '{}': {}", p.display(), e);
+    let mut f = BufWriter::new(File::create(&p).map_err(io)?);
+    writeln!(f, "entry,file_index,unk1,bytes,triplets,name").map_err(io)?;
+    for r in &all {
+        println!("{:>7} 0x{:08X} {:>10} {:>9}  {}", r.entry, r.fi, r.bytes, r.count, r.name);
+        writeln!(f, "{},0x{:x},0x{:08X},{},{},{}", r.entry, r.fi, r.unk1, r.bytes, r.count, csv_q(&r.name)).map_err(io)?;
+    }
+    f.flush().map_err(io)?;
+    println!("\n-> {}", p.display());
+    Ok(())
+}
+
 pub fn run(archive: &crate::archive::Archive, opts: &Opts, out_dir: &Path) -> Result<(), String> {
+    if opts.colours { return run_colours(archive, opts, out_dir); }
     if !opts.same.is_empty() { return run_same(archive, opts, out_dir); }
     if !opts.rows.is_empty() { return run_rows(archive, opts); }
     if !opts.yes.is_empty() { return run_compare(archive, opts, out_dir); }
@@ -892,5 +984,27 @@ mod tests {
         std::fs::write(&dir, "layer_id,r,g,b,pixels,name\n0,1,2,3,4,\n4841,1,2,3,4,\n75,1,2,3,4,x\n").unwrap();
         assert_eq!(ids_from_legend(&dir).unwrap(), vec![0, 4841, 75]);
         assert_eq!(strings(b"\x00ab\x00water_lava\x01xyz1234", 4), vec!["water_lava".to_string(), "xyz1234".to_string()]);
+    }
+
+    #[test]
+    fn counts_little_endian_colours_only() {
+        let floats = |v: [f32; 3]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let mut d = vec![0u8; 101];
+        d.extend(floats([0.8, 0.4, 0.2]));
+        d.extend(vec![0u8; 3000]);
+        d.extend(floats([0.1, 0.5, 0.9]));
+        assert_eq!(colour_count(&d), Some(2));
+        let be: Vec<u8> = [0.8f32, 0.4, 0.2].iter().flat_map(|x| x.to_be_bytes()).collect();
+        assert_eq!(colour_count(&be), None);
+        // runs of 1.0 must not turn into colours, as they did when read big endian
+        assert_eq!(colour_count(&floats([1.0, 1.0, 1.0]).repeat(20)), None);
+        // only past the probed bytes: not reported
+        let mut late = vec![0u8; 2000];
+        late.extend(floats([0.8, 0.4, 0.2]));
+        assert_eq!(colour_count(&late), None);
+        // zeros, greys, axes, unit vectors and large values are not colours
+        for v in [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.0, 1.0, 0.0], [0.6, 0.8, 0.0], [12.0, 0.5, 0.2]] {
+            assert!(!is_colour(v), "{:?}", v);
+        }
     }
 }
