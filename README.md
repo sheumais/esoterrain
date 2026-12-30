@@ -14,20 +14,8 @@ https://en.uesp.net/wiki/ESO_Mod:DAT_File_Contents <-- holy grail of information
 
 https://github.com/doodlum/eso-shader-tools
 
-![Northern Elsweyr Render](northern_elsweyr_colour.png)
-
-
-Exports the heightmap data, colourmap, model fixture locations, dev overlay and some other data that idk what it is yet
-
-Also has functionality for exporting some file tables, like every furniture model and every non-human creature model.
-
-generate mnf with (as documented in esoextractdata readme)
-```shell
-./EsoExtractData.exe "C:\Program Files (x86)\Steam\steamapps\common\Zenimax Online\The Elder Scrolls Online\depot\eso.mnf" .\export\ -m eso_mnf.csv -k
-```
-
-![Rockgrove Render](rockgrove.png)
-
+![Rockgrove Render](reference_images/rockgrove.png)
+![Blackreach Render](reference_images/blackreach.png)
 
 
 # Documentation
